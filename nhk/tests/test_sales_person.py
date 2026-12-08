@@ -44,9 +44,12 @@ def _sales_login(cleanup):
 
 	employee = frappe.db.get_value("Employee", {"user_id": email}, "name")
 	sales_person = frappe.db.get_value("Sales Person", {"employee": employee}, "name") if employee else None
-	# Deleted newest first. The NHK User goes first and its `on_trash` removes the
-	# Sales Person, Employee and login it made; the rest are only there in case
-	# it could not (`delete_doc` ignores a record already gone).
+	# Submitted records cannot be deleted; nothing in NHK User runs on cancel.
+	frappe.db.set_value("NHK User", nhk_user.name, "docstatus", 2, update_modified=False)
+	# Deleted newest first, so the NHK User goes last. Its `on_trash` deletes the
+	# login it made, which fails on links while the Employee still exists; by then
+	# the records below are gone and it has nothing left to do.
+	cleanup.add("NHK User", nhk_user.name)
 	for doctype, name in (
 		*(("Contact", c) for c in frappe.get_all("Contact", filters={"user": email}, pluck="name")),
 		("User", email),
@@ -55,9 +58,6 @@ def _sales_login(cleanup):
 	):
 		if name:
 			cleanup.add(doctype, name)
-	# Submitted records cannot be deleted; nothing in NHK User runs on cancel.
-	frappe.db.set_value("NHK User", nhk_user.name, "docstatus", 2, update_modified=False)
-	cleanup.add("NHK User", nhk_user.name)
 	frappe.db.commit()
 
 	assert employee and sales_person, "NHK User made no Employee or Sales Person for %s" % email
@@ -176,10 +176,14 @@ def test_a_login_with_two_sales_persons_is_neither(cleanup):
 
 	user, name = _sales_login(cleanup)
 	employee = frappe.db.get_value("Sales Person", name, "employee")
+	# ERPNext refuses a second Sales Person on one Employee when it validates, but
+	# records imported or edited in the database can still pair them, and identity
+	# must then fail closed. Skip validation to make that pair.
 	twin = frappe.get_doc({"doctype": "Sales Person", "sales_person_name": "V3 twin " + uuid.uuid4().hex[:8],
 		"employee": employee, "is_group": 0,
-		"parent_sales_person": frappe.db.get_value("Sales Person", name, "parent_sales_person")}).insert(
-		ignore_permissions=True)
+		"parent_sales_person": frappe.db.get_value("Sales Person", name, "parent_sales_person")})
+	twin.flags.ignore_validate = True
+	twin.insert(ignore_permissions=True)
 	# Before the login's own records, which still link to the Employee.
 	cleanup.add("Sales Person", twin.name)
 	frappe.db.commit()
