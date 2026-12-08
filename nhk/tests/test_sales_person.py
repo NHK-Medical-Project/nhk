@@ -46,7 +46,7 @@ def _sales_login(cleanup):
 	sales_person = frappe.db.get_value("Sales Person", {"employee": employee}, "name") if employee else None
 	# Deleted newest first. The NHK User goes first and its `on_trash` removes the
 	# Sales Person, Employee and login it made; the rest are only there in case
-	# it could not, and are skipped when already gone.
+	# it could not (`delete_doc` ignores a record already gone).
 	for doctype, name in (
 		*(("Contact", c) for c in frappe.get_all("Contact", filters={"user": email}, pluck="name")),
 		("User", email),
@@ -62,6 +62,13 @@ def _sales_login(cleanup):
 
 	assert employee and sales_person, "NHK User made no Employee or Sales Person for %s" % email
 	return email, sales_person
+
+
+def _sales_logins():
+	"""Every login that resolves to exactly one enabled Sales Person."""
+	from nhk.api.sales_person import sales_person_of
+
+	return [u for u in frappe.get_all("User", filters={"enabled": 1}, pluck="name") if sales_person_of(u)]
 
 
 def _no_sales_person(users):
@@ -131,6 +138,22 @@ def test_whoami_for_logins_that_are_no_sales_person(cleanup):
 	for user in (_no_sales_person({technician_only()} | {office_only()} | _people()), "Administrator"):
 		me = _as(user, ops.whoami)
 		assert me["is_sales_person"] is False and me["sales_person"] is None, (user, me)
+
+
+def test_whoami_for_sales_persons_who_are_also_office_staff_or_technicians(cleanup):
+	"""Every mix the app draws tabs for: the flags are independent (app ADR-0006).
+	Real logins: on the snapshot every Sales Person with a login is one of these."""
+	from nhk.api import ops
+	from test_ops import _holders, _technician_logins
+
+	# Lower case, as `test_ops` compares logins.
+	sales = {u.lower() for u in _sales_logins()}
+	for others, what in ((_holders("NHK Admin"), "office"), (_technician_logins(), "technician")):
+		users = sorted(sales & others)
+		assert users, "no sales person on this site who is also %s" % what
+		me = _as(users[0], ops.whoami)
+		assert me["is_sales_person"] is True, (users[0], me)
+		assert me["is_office" if what == "office" else "is_technician"] is True, (users[0], me)
 
 
 def test_the_role_alone_does_not_make_a_sales_person(cleanup):
