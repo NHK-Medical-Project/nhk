@@ -23,6 +23,7 @@ import frappe
 from frappe import _
 
 from nhk.api.order_steps import DeviceOnAnotherOrder, _refuse
+from nhk.api.sales_order_lock import assert_operations
 
 BACK = "Submitted to Office"
 
@@ -86,6 +87,7 @@ def submit_order_to_office(docname, item_code, submitted_date, send_email=None, 
 	device left alone; every other device must be this order's."""
 	from erpnext.selling.doctype.sales_order.sales_order import make_submitted_to_office
 
+	assert_operations()
 	frappe.has_permission("Sales Order", "write", docname, throw=True)
 	doc = frappe.get_doc("Sales Order", docname)
 	back = {row.item_code for row in doc.items if row.child_status == BACK}
@@ -101,6 +103,7 @@ def submit_row_to_office(item_code, submission_datetime, docname, child_name):
 	"""The row's Submitted to Office, which says why when it refuses."""
 	from erpnext.selling.doctype.sales_order.sales_order import update_status_to_submitted_to_office
 
+	assert_operations()
 	frappe.has_permission("Sales Order", "write", docname, throw=True)
 	row = frappe.db.get_value(
 		"Sales Order Item", {"name": child_name, "parent": docname}, ("item_code", "child_status"), as_dict=True)
