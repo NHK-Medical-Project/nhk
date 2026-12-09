@@ -40,7 +40,8 @@ MAX_COMMENT = 2000
 #: * **Active** -- with the patient (rentals in use or due back), or the
 #:   technician's work is done and the order is not yet closed.
 #: * **Completed** -- finished, closed or cancelled. A cancelled order is
-#:   in this stage by its status but is never listed (see `_scope`).
+#:   in this stage by its status but is listed and counted only when asked for
+#:   (`include_cancelled`, see `_scope`).
 STAGES = (
 	("draft", "Draft", ("Draft",)),
 	("open", "Open", (
@@ -147,13 +148,15 @@ def stage_of(status):
 	return None
 
 
-def _scope(sales_person, stage=None, search=""):
-	"""The `where` clause (and values) for the caller's orders: theirs, not cancelled, in `stage`, matching `search`.
+def _scope(sales_person, stage=None, search="", include_cancelled=False):
+	"""The `where` clause (and values) for the caller's orders: theirs, in `stage`, matching `search`.
 
 	The Sales Person is always part of it: a stage, a search or a cursor can
 	only narrow what the caller owns, never widen it.
 	"""
-	clauses = ["so.sales_person = %(sales_person)s", "so.docstatus < 2"]
+	clauses = ["so.sales_person = %(sales_person)s"]
+	if not include_cancelled:
+		clauses.append("so.docstatus < 2")
 	values = {"sales_person": sales_person}
 	if stage:
 		statuses = next((s for key, _label, s in STAGES if key == stage), None)
@@ -175,9 +178,9 @@ def _scope(sales_person, stage=None, search=""):
 	return " and ".join(clauses), values
 
 
-def _stage_counts(sales_person, search=""):
+def _stage_counts(sales_person, search="", include_cancelled=False):
 	"""[{key, label, count}] for the four stages, in order, under `search`."""
-	where, values = _scope(sales_person, None, search)
+	where, values = _scope(sales_person, None, search, include_cancelled)
 	by_status = dict(frappe.db.sql(
 		f"select so.status, count(*) from `tabSales Order` so where {where} group by so.status", values))
 	return [{"key": key, "label": label, "count": sum(by_status.get(s, 0) for s in statuses)}
@@ -185,13 +188,13 @@ def _stage_counts(sales_person, search=""):
 
 
 @frappe.whitelist()
-def home(search=None):
+def home(search=None, include_cancelled=0):
 	"""The stage shortcuts for Home: the four stages and how many of the caller's orders each holds."""
-	return {"stages": _stage_counts(current_sales_person(), cstr(search).strip())}
+	return {"stages": _stage_counts(current_sales_person(), cstr(search).strip(), bool(cint(include_cancelled)))}
 
 
 @frappe.whitelist()
-def orders(stage=None, search=None, cursor=None, limit=DEFAULT_LIMIT):
+def orders(stage=None, search=None, cursor=None, limit=DEFAULT_LIMIT, include_cancelled=0):
 	"""One page of the caller's Sales Orders, Draft to Completed, newest first.
 
 	`stage` is a stage key (`STAGES`); without one every stage is listed.
@@ -199,12 +202,14 @@ def orders(stage=None, search=None, cursor=None, limit=DEFAULT_LIMIT):
 	number. Pages are keyed on the creation time and name, not offsets, so an
 	order arriving while someone scrolls does not shift the rest. `stages` are
 	the four counts under the same search, whatever stage is listed.
+	Cancelled orders are left out of the list and the counts unless `include_cancelled` is 1.
 	"""
 	sales_person = current_sales_person()
 	search = cstr(search).strip()
 	limit = min(max(cint(limit) or DEFAULT_LIMIT, 1), MAX_LIMIT)
 
-	where, values = _scope(sales_person, cstr(stage).strip() or None, search)
+	include_cancelled = bool(cint(include_cancelled))
+	where, values = _scope(sales_person, cstr(stage).strip() or None, search, include_cancelled)
 	if cursor:
 		try:
 			after_creation, after_name = cstr(cursor).split("|", 1)
@@ -227,7 +232,7 @@ def orders(stage=None, search=None, cursor=None, limit=DEFAULT_LIMIT):
 	return {
 		"rows": rows,
 		"next_cursor": "%s|%s" % (last.creation, last.name) if more else None,
-		"stages": _stage_counts(sales_person, search),
+		"stages": _stage_counts(sales_person, search, include_cancelled),
 	}
 
 

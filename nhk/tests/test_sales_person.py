@@ -411,6 +411,40 @@ def test_cancelled_orders_are_not_listed_or_counted_and_a_bad_stage_is_refused(c
 	raise AssertionError("an unknown stage was accepted")
 
 
+def test_include_cancelled_adds_them_to_list_counts_and_search_and_only_the_callers(cleanup):
+	from nhk.api import sales_person
+	from test_order_form import _mobile
+
+	mine, theirs = _sales_users(2)
+	mobile = _mobile()
+	before = _as(mine, sales_person.home)
+	before_with = _as(mine, sales_person.home, include_cancelled=1)
+	mine_cancelled = _order_in(cleanup, mine, "Cancelled", patient_name="Cancelled Mine", mobile=mobile)
+	theirs_cancelled = _order_in(cleanup, theirs, "Cancelled", patient_name="Cancelled Theirs", mobile=mobile)
+	for name in (mine_cancelled, theirs_cancelled):
+		frappe.db.set_value("Sales Order", name, "docstatus", 2, update_modified=False)
+
+	# Off by default: lists and counts are as they were, and an explicit 0 is the same.
+	assert _as(mine, sales_person.home) == before
+	assert _as(mine, sales_person.home, include_cancelled=0) == before
+	assert _as(mine, sales_person.orders, search=mobile)["rows"] == []
+
+	# On: the cancelled order is in the Completed stage, its count and the search.
+	home = _as(mine, sales_person.home, include_cancelled=1)
+	assert _count(home, "completed") == _count(before_with, "completed") + 1, (before_with, home)
+	assert [_count(home, s) for s in ("draft", "open", "active")] == [_count(before_with, s) for s in ("draft", "open", "active")]
+	rows, _ = _all_rows(mine, stage="completed", include_cancelled=1)
+	assert mine_cancelled in [r.name for r in rows]
+	assert len(rows) == _count(home, "completed")
+	assert [r.name for r in _all_rows(mine, search=mobile, include_cancelled=1)[0]] == [mine_cancelled]
+	assert [r.docstatus for r in _all_rows(mine, search=mobile, include_cancelled=1)[0]] == [2]
+	page = _as(mine, sales_person.orders, search=mobile, include_cancelled=1)
+	assert _count(page, "completed") == 1
+	# Never the other Sales Person's.
+	everything = {r.name for r in _all_rows(mine, include_cancelled=1)[0]}
+	assert theirs_cancelled not in everything
+
+
 # --------------------------------------------------------------------------
 # push devices
 # --------------------------------------------------------------------------
