@@ -14,9 +14,13 @@ The override applies to HTTP calls only. Python that imports a fork function
 (the staff API for technicians, `nhk.api.payment_collection`, `nhk.api.visits`)
 is not affected, which is why technician flows through the app keep working.
 
-Not here: the five undo/submit functions `nhk` already replaces
-(`nhk.api.order_undo`, `nhk.api.submit_to_office`), which check Sales Order write
-permission, and the ones the fork checks itself (`EXEMPT`).
+Not wrapped here: the five undo/submit functions `nhk` already replaces
+(`nhk.api.order_undo`, `nhk.api.submit_to_office`). They check Sales Order write
+permission, and call `assert_operations` as well, so that a made-up order name
+cannot get past the permission check on a document that does not exist. Also
+left alone: the functions the fork checks itself (`EXEMPT`) and the two class
+methods `create/cancel_stock_reservation_entries`, which run through
+`run_doc_method` and so need read permission on the order.
 """
 
 import functools
@@ -90,7 +94,7 @@ EXEMPT = {
 def assert_operations(user: str | None = None) -> None:
 	"""Refuse anyone who holds none of the Operations roles."""
 	user = user or frappe.session.user
-	if OPERATIONS_ROLES and set(frappe.get_roles(user)).isdisjoint(OPERATIONS_ROLES):
+	if set(frappe.get_roles(user)).isdisjoint(OPERATIONS_ROLES):
 		frappe.throw(_("Only Operations can do this."), frappe.PermissionError)
 
 

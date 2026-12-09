@@ -218,17 +218,18 @@ scheduler_events = {
 # Overriding Methods
 # ------------------------------
 #
-# The rental device table's undo buttons, each now with a reason on the order's
-# timeline (`nhk.api.order_undo`, .scratch/order-status-guards). The fork's
-# versions check no permission and record nothing.
 from nhk.api.sales_order_lock import FORK as _SALES_ORDER, LOCKED as _LOCKED_SALES_ORDER_ACTIONS
 
 # The fork's unchecked Sales Order actions, refused to anyone outside Operations
-# (`nhk.api.sales_order_lock`). The five entries below are replaced separately.
+# (`nhk.api.sales_order_lock`).
 override_whitelisted_methods = {
 	"%s.%s" % (_SALES_ORDER, _name): "nhk.api.sales_order_lock.%s" % _name
 	for _name in _LOCKED_SALES_ORDER_ACTIONS
 }
+
+# The rental device table's undo buttons, each now with a reason on the order's
+# timeline (`nhk.api.order_undo`, .scratch/order-status-guards), and Submitted to
+# Office, all replaced by hand. The fork's versions record nothing.
 override_whitelisted_methods |= {
 	"erpnext.selling.doctype.sales_order.sales_order.update_status_to_pickup":
 		"nhk.api.order_undo.back_to_pickup",
