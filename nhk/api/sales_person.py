@@ -267,6 +267,7 @@ def order(name):
 		"order_type": doc.order_type,
 		"status": doc.status,
 		"is_draft": doc.docstatus == 0,
+		"is_cancelled": doc.docstatus == 2,
 		"transaction_date": doc.transaction_date,
 		"delivery_date": doc.delivery_date,
 		"form": {f.fieldname[len("custom_of_"):]: doc.get(f.fieldname) for f in doc.meta.fields
@@ -280,7 +281,8 @@ def order(name):
 
 
 def _payment(doc):
-	"""What is owed on a submitted order, or None for a draft (nothing is billed before the office submits it).
+	"""What is owed on a submitted order; None for a draft (nothing is billed before the office submits it)
+	and for a cancelled one (`is_cancelled` says why).
 
 	The figures are `get_sales_order_details`, the ones the job screen, the
 	Office tab and the desk's "Enter Payment Details" use; `status` is Pending

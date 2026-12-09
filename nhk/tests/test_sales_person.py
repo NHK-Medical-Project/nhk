@@ -640,6 +640,20 @@ def test_order_details_give_the_payment_status_of_a_submitted_order(cleanup):
 		"Paid", 1500, 0, "Fully Paid"), payment
 
 
+def test_order_details_of_a_cancelled_order_say_so_and_give_no_payment(cleanup):
+	from nhk.api import sales_person
+
+	mine = _sales_users(1)[0]
+	name = _order_in(cleanup, mine, "Cancelled")
+	frappe.db.set_value("Sales Order", name, "docstatus", 2, update_modified=False)
+
+	details = _as(mine, sales_person.order, name)
+	assert (details["is_cancelled"], details["is_draft"], details["payment"]) == (True, False, None), details
+
+	draft = _as(mine, sales_person.order, _submit(cleanup, mine))
+	assert draft["is_cancelled"] is False, draft
+
+
 # --------------------------------------------------------------------------
 # push devices
 # --------------------------------------------------------------------------
