@@ -343,6 +343,9 @@ fixtures = [
 	# V3: a Sales Person login is the NHK Sales profile, which carries only the
 	# NHK Sales Person role -- no desk access, no permissions (nhk.api.sales_person).
 	{"dt": "Role Profile", "filters": [["name", "in", ["NHK Sales"]]]},
+	# V3: the Sales Person's notes for Operations on a Sales Order, written from
+	# the app (nhk.api.sales_person.set_pcc_remarks) or in the desk.
+	{"dt": "Custom Field", "filters": [["name", "in", ["Sales Order-custom_pcc_remarks"]]]},
 ]
 
 

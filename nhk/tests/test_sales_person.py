@@ -448,6 +448,199 @@ def test_include_cancelled_adds_them_to_list_counts_and_search_and_only_the_call
 
 
 # --------------------------------------------------------------------------
+# order details and PCC Remarks (V3 ticket 05)
+# --------------------------------------------------------------------------
+
+PCC = "custom_pcc_remarks"
+
+
+def _versions_of(cleanup, name):
+	"""The Version rows on the order, oldest first; the clean-up deletes them."""
+	rows = frappe.get_all("Version", filters={"ref_doctype": "Sales Order", "docname": name},
+		fields=["name", "data", "owner"], order_by="creation asc")
+	for row in rows:
+		if ("Version", row.name) not in cleanup._records:
+			cleanup.add("Version", row.name)
+	return rows
+
+
+def _submitted(cleanup, name):
+	"""Mark the test's draft submitted, as the office would leave it. The clean-up makes it a draft again
+	first, since a submitted order cannot be deleted."""
+	cleanup.restore("Sales Order", name, "docstatus")
+	frappe.db.set_value("Sales Order", name, "docstatus", 1, update_modified=False)
+
+
+def _pcc_changes(cleanup, name):
+	"""[(old, new)] for every PCC Remarks change in the order's version log."""
+	return [(old, new) for v in _versions_of(cleanup, name)
+		for field, old, new in (frappe.parse_json(v.data) or {}).get("changed", []) if field == PCC]
+
+
+def test_pcc_remarks_is_a_change_tracked_field_on_the_sales_order_editable_after_submit(cleanup):
+	assert frappe.get_meta("Sales Order").track_changes
+	field = frappe.get_meta("Sales Order").get_field(PCC)
+	assert field, "no %s on Sales Order: migrate the fixture" % PCC
+	assert field.label == "PCC Remarks", field.label
+	# Text Editor and Code fields are left out of the version log by Frappe.
+	assert field.fieldtype in ("Small Text", "Text", "Long Text"), field.fieldtype
+	assert field.allow_on_submit, "Operations must be able to edit it on a submitted order"
+	assert not field.read_only and not field.hidden
+	assert frappe.db.exists("Custom Field", "Sales Order-" + PCC)
+
+
+def test_a_sales_person_sets_pcc_remarks_and_the_old_text_stays_in_the_version_log(cleanup):
+	from nhk.api import sales_person
+
+	mine = _sales_users(1)[0]
+	name = _submit(cleanup, mine)
+
+	first = _as(mine, sales_person.set_pcc_remarks, name, "  Patient wants delivery after 5 pm  ")
+	assert first["pcc_remarks"] == "Patient wants delivery after 5 pm", first
+	assert frappe.db.get_value("Sales Order", name, PCC) == "Patient wants delivery after 5 pm"
+
+	_as(mine, sales_person.set_pcc_remarks, name, "Delivery after 6 pm; call the son first")
+	assert frappe.db.get_value("Sales Order", name, PCC) == "Delivery after 6 pm; call the son first"
+	assert _pcc_changes(cleanup, name) == [
+		(None, "Patient wants delivery after 5 pm"),
+		("Patient wants delivery after 5 pm", "Delivery after 6 pm; call the son first"),
+	], _pcc_changes(cleanup, name)
+	assert {v.owner for v in _versions_of(cleanup, name)} == {mine}
+	# Desk users see who changed it and when.
+	assert frappe.db.get_value("Sales Order", name, "modified_by") == mine
+
+	# The same text again changes nothing and adds no version.
+	again = _as(mine, sales_person.set_pcc_remarks, name, "Delivery after 6 pm; call the son first")
+	assert again["changed"] is False, again
+	assert len(_pcc_changes(cleanup, name)) == 2
+
+	# Markup is cleaned as a desk save would clean it.
+	_as(mine, sales_person.set_pcc_remarks, name, "<script>alert(1)</script>Call the son first")
+	stored = frappe.db.get_value("Sales Order", name, PCC)
+	assert "<script" not in stored and "Call the son first" in stored, stored
+	_as(mine, sales_person.set_pcc_remarks, name, "Delivery after 6 pm; call the son first")
+	assert len(_pcc_changes(cleanup, name)) == 4
+
+	# Clearing them is an edit too.
+	_as(mine, sales_person.set_pcc_remarks, name, "")
+	assert not frappe.db.get_value("Sales Order", name, PCC), frappe.db.get_value("Sales Order", name, PCC)
+	assert len(_pcc_changes(cleanup, name)) == 5
+
+
+def test_pcc_remarks_on_a_submitted_order_and_too_long_remarks_are_refused(cleanup):
+	from nhk.api import sales_person
+
+	mine = _sales_users(1)[0]
+	name = _order_in(cleanup, mine, "Active")
+	_submitted(cleanup, name)
+
+	_as(mine, sales_person.set_pcc_remarks, name, "Pickup on Sunday morning only")
+	assert frappe.db.get_value("Sales Order", name, PCC) == "Pickup on Sunday morning only"
+	assert frappe.db.get_value("Sales Order", name, ["status", "docstatus"]) == ("Active", 1)
+
+	try:
+		_as(mine, sales_person.set_pcc_remarks, name, "x" * (sales_person.MAX_PCC_REMARKS + 1))
+	except frappe.ValidationError:
+		pass
+	else:
+		raise AssertionError("over-long PCC Remarks were taken")
+	assert frappe.db.get_value("Sales Order", name, PCC) == "Pickup on Sunday morning only"
+	_versions_of(cleanup, name)
+
+
+def test_pcc_remarks_are_refused_on_another_sales_persons_order(cleanup):
+	from nhk.api import sales_person
+
+	mine, theirs = _sales_users(2)
+	name = _submit(cleanup, mine)
+	try:
+		_as(theirs, sales_person.set_pcc_remarks, name, "Not my patient")
+	except frappe.PermissionError:
+		pass
+	else:
+		raise AssertionError("another sales person set PCC Remarks")
+	assert not frappe.db.get_value("Sales Order", name, PCC), frappe.db.get_value("Sales Order", name, PCC)
+	assert _pcc_changes(cleanup, name) == [], _pcc_changes(cleanup, name)
+
+
+def test_operations_edit_pcc_remarks_in_the_desk_and_the_old_text_is_versioned(cleanup):
+	from nhk.api import sales_person
+
+	mine = _sales_users(1)[0]
+	name = _submit(cleanup, mine)
+	_as(mine, sales_person.set_pcc_remarks, name, "Needs a wheelchair at delivery")
+
+	def desk_edit():
+		doc = frappe.get_doc("Sales Order", name)
+		# A form's draft cannot be saved in the desk until the office links the Referrer.
+		doc.custom_referrer = frappe.get_all("Referrer", limit=1, pluck="name")[0]
+		doc.set(PCC, "Needs a wheelchair at delivery (arranged)")
+		doc.save()
+
+	_as(office_only(), desk_edit)
+	assert _pcc_changes(cleanup, name)[-1] == (
+		"Needs a wheelchair at delivery", "Needs a wheelchair at delivery (arranged)")
+
+
+def test_order_details_show_pcc_remarks_payment_and_history(cleanup):
+	from nhk.api import sales_person
+
+	mine = _sales_users(1)[0]
+	name = _submit(cleanup, mine, patient_name="Details Test Patient")
+	_as(mine, sales_person.comment, name, "Called the patient")
+	_as(mine, sales_person.set_pcc_remarks, name, "First note")
+	_as(mine, sales_person.set_pcc_remarks, name, "Second note")
+
+	details = _as(mine, sales_person.order, name)
+	assert details["pcc_remarks"] == "Second note", details
+	assert details["customer_name"] == "Details Test Patient", details
+	# A form's draft is in status Pending until the office submits it.
+	assert details["is_draft"] is True and details["status"] == "Pending", details
+	assert details["order_type"] and details["transaction_date"], details
+	assert details["items"] and details["items"][0]["qty"], details["items"]
+	assert details["form"]["patient_name"] == "Details Test Patient", details["form"]
+	# A draft is not billed yet: no payment status until the office submits it.
+	assert details["payment"] is None, details["payment"]
+	# Nothing here offers the Sales Person a way to change the order.
+	assert "actions" not in details
+
+	kinds = [(e["kind"], e.get("text") or e.get("to")) for e in details["timeline"]]
+	assert ("comment", "Called the patient") in kinds, kinds
+	remarks = [e for e in details["timeline"] if e["kind"] == "pcc_remarks"]
+	assert [(e["from"], e["to"]) for e in remarks] == [(None, "First note"), ("First note", "Second note")], remarks
+	assert all(e["by"] for e in remarks)
+	assert [e["at"] for e in details["timeline"]] == sorted(e["at"] for e in details["timeline"])
+	_versions_of(cleanup, name)
+
+
+def test_order_details_give_the_payment_status_of_a_submitted_order(cleanup):
+	from nhk.api import sales_person
+
+	mine = _sales_users(1)[0]
+	name = _order_in(cleanup, mine, "Active")
+	_submitted(cleanup, name)
+	frappe.db.set_value("Sales Order", name, {"rounded_total": 1500, "grand_total": 1500, "security_deposit": "0"},
+		update_modified=False)
+
+	payment = _as(mine, sales_person.order, name)["payment"]
+	assert payment == {
+		"status": "Pending", "total": 1500, "paid": 0, "unpaid": 1500, "rental_status": "Unpaid",
+		"deposit": 0, "deposit_paid": 0, "deposit_unpaid": 0, "deposit_status": "Not Applicable",
+	}, payment
+
+	# A payment the office has recorded against the order (draft or submitted counts, as in the desk).
+	entry = "TEST-PE-" + uuid.uuid4().hex[:10]
+	frappe.db.sql("""insert into `tabPayment Entry` (name, sales_order_id, paid_amount, docstatus, creation,
+		modified, owner, modified_by) values (%s, %s, 1500, 0, now(), now(), 'Administrator', 'Administrator')""",
+		(entry, name))
+	cleanup.add_row("Payment Entry", entry)
+
+	payment = _as(mine, sales_person.order, name)["payment"]
+	assert (payment["status"], payment["paid"], payment["unpaid"], payment["rental_status"]) == (
+		"Paid", 1500, 0, "Fully Paid"), payment
+
+
+# --------------------------------------------------------------------------
 # push devices
 # --------------------------------------------------------------------------
 

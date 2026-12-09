@@ -20,13 +20,21 @@ import re
 
 import frappe
 from frappe import _
-from frappe.utils import cint, cstr
+from frappe.utils import cint, cstr, flt
 
 ORDER = "Sales Order"
 
 DEFAULT_LIMIT = 50
 MAX_LIMIT = 200
 MAX_COMMENT = 2000
+MAX_PCC_REMARKS = 2000
+
+#: The Sales Order field holding the Sales Person's PCC Remarks (fixture
+#: `Sales Order-custom_pcc_remarks`). Change-tracked: each edit leaves a Version.
+PCC_REMARKS = "custom_pcc_remarks"
+
+#: The Version changes `order` shows in its timeline, and the kind each one is.
+_TIMELINE_CHANGES = {"status": "status", "docstatus": "status", PCC_REMARKS: "pcc_remarks"}
 
 #: The four stages a Sales Person follows an order through, and the Sales Order
 #: statuses each one holds. The one place this mapping lives (V3 spec: Sales
@@ -243,7 +251,12 @@ def orders(stage=None, search=None, cursor=None, limit=DEFAULT_LIMIT, include_ca
 
 @frappe.whitelist()
 def order(name):
-	"""One of the caller's Sales Orders: what the form said, its items (no amounts), and its timeline."""
+	"""One of the caller's Sales Orders: what the form said, its items (no amounts), what is owed, the PCC
+	Remarks and its timeline.
+
+	Read-only: nothing here lets the Sales Person change the order beyond
+	`comment` and `set_pcc_remarks`, so it carries no `actions`.
+	"""
 	_own_order(name)
 	doc = frappe.get_doc(ORDER, name)
 	return {
@@ -260,7 +273,36 @@ def order(name):
 			if f.fieldname.startswith("custom_of_") and f.fieldtype not in ("Section Break", "Column Break", "Tab Break")},
 		"items": [{"item_code": i.item_code, "item_name": i.item_name, "description": i.description, "qty": i.qty}
 			for i in doc.items],
+		"pcc_remarks": doc.get(PCC_REMARKS) or "",
+		"payment": _payment(doc),
 		"timeline": _timeline(doc.name),
+	}
+
+
+def _payment(doc):
+	"""What is owed on a submitted order, or None for a draft (nothing is billed before the office submits it).
+
+	The figures are `get_sales_order_details`, the ones the job screen, the
+	Office tab and the desk's "Enter Payment Details" use; `status` is Pending
+	or Paid as the Office tab reads them (`nhk.api.ops._payment_status`).
+	"""
+	if doc.docstatus != 1:
+		return None
+	from nhk.api.ops import _payment_status
+	from nhk.custom_script import get_sales_order_details
+
+	detail = get_sales_order_details(doc.name)
+	return {
+		"status": _payment_status(detail),
+		"total": doc.rounded_total or 0,
+		"paid": detail["paid_rental_amount"],
+		"unpaid": detail["unpaid_rental_amount"],
+		"rental_status": detail["rental_payment_status"],
+		# A Data field on the fork's Sales Order: a number typed as text, or nothing.
+		"deposit": flt(doc.security_deposit),
+		"deposit_paid": detail["paid_security_deposit_amount"],
+		"deposit_unpaid": detail["unpaid_security_deposit_amount"],
+		"deposit_status": detail["security_deposit_payment_status"],
 	}
 
 
@@ -278,8 +320,41 @@ def comment(name, text):
 	return {"name": added.name, "creation": added.creation}
 
 
+@frappe.whitelist(methods=["POST"])
+def set_pcc_remarks(name, text):
+	"""Replace the PCC Remarks on one of the caller's Sales Orders, at any stage.
+
+	The old text is kept: the edit is written as a Version, as a desk save
+	writes one, so Operations sees who changed it and from what in the order's
+	history. Only this field is written, without the order's own save, so a
+	note never runs the Sales Order's validations or its after-submit steps.
+	Markup is cleaned as a desk save cleans it. The same text again changes
+	nothing. Returns the stored text and whether it changed.
+	"""
+	_own_order(name)
+	text = cstr(text).strip()
+	if len(text) > MAX_PCC_REMARKS:
+		frappe.throw(_("PCC Remarks are at most {0} characters.").format(MAX_PCC_REMARKS))
+	if "<" in text or ">" in text:
+		from frappe.utils.html_utils import sanitize_html
+
+		text = sanitize_html(text).strip()
+
+	doc = frappe.get_doc(ORDER, name)
+	if (doc.get(PCC_REMARKS) or "") == text:
+		return {"pcc_remarks": text, "changed": False}
+
+	# The order as it was, child rows and all under their own names, so the Version holds this one change.
+	before = frappe.get_doc(doc.as_dict())
+	doc.db_set(PCC_REMARKS, text, notify=True)
+	version = frappe.new_doc("Version")
+	if version.update_version_info(before, doc):
+		version.insert(ignore_permissions=True)
+	return {"pcc_remarks": text, "changed": True}
+
+
 def _timeline(name):
-	"""Comments and status changes on the order, oldest first."""
+	"""Comments, status changes and PCC Remarks edits on the order, oldest first."""
 	entries = [
 		{"kind": "comment", "at": c.creation, "by": frappe.utils.get_fullname(c.owner), "text": c.content}
 		for c in frappe.get_all(
@@ -296,8 +371,8 @@ def _timeline(name):
 		ignore_permissions=True,
 	):
 		for field, old, new in (frappe.parse_json(v.data) or {}).get("changed", []):
-			if field in ("status", "docstatus"):
-				entries.append({"kind": "status", "at": v.creation, "by": frappe.utils.get_fullname(v.owner),
-					"field": field, "from": old, "to": new})
+			if field in _TIMELINE_CHANGES:
+				entries.append({"kind": _TIMELINE_CHANGES[field], "at": v.creation,
+					"by": frappe.utils.get_fullname(v.owner), "field": field, "from": old, "to": new})
 	entries.sort(key=lambda e: e["at"])
 	return entries
