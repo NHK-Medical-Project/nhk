@@ -427,6 +427,8 @@ def test_include_cancelled_adds_them_to_list_counts_and_search_and_only_the_call
 	# Off by default: lists and counts are as they were, and an explicit 0 is the same.
 	assert _as(mine, sales_person.home) == before
 	assert _as(mine, sales_person.home, include_cancelled=0) == before
+	assert _as(mine, sales_person.home, include_cancelled="false") == before
+	assert _count(_as(mine, sales_person.home, include_cancelled="true"), "completed") == _count(before_with, "completed") + 1
 	assert _as(mine, sales_person.orders, search=mobile)["rows"] == []
 
 	# On: the cancelled order is in the Completed stage, its count and the search.

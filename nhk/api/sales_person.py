@@ -148,6 +148,11 @@ def stage_of(status):
 	return None
 
 
+def _flag(value):
+	"""A query-string flag: 1 or "true" (any case) is on, anything else is off."""
+	return bool(cint(value)) or cstr(value).strip().lower() == "true"
+
+
 def _scope(sales_person, stage=None, search="", include_cancelled=False):
 	"""The `where` clause (and values) for the caller's orders: theirs, in `stage`, matching `search`.
 
@@ -190,7 +195,7 @@ def _stage_counts(sales_person, search="", include_cancelled=False):
 @frappe.whitelist()
 def home(search=None, include_cancelled=0):
 	"""The stage shortcuts for Home: the four stages and how many of the caller's orders each holds."""
-	return {"stages": _stage_counts(current_sales_person(), cstr(search).strip(), bool(cint(include_cancelled)))}
+	return {"stages": _stage_counts(current_sales_person(), cstr(search).strip(), _flag(include_cancelled))}
 
 
 @frappe.whitelist()
@@ -208,7 +213,7 @@ def orders(stage=None, search=None, cursor=None, limit=DEFAULT_LIMIT, include_ca
 	search = cstr(search).strip()
 	limit = min(max(cint(limit) or DEFAULT_LIMIT, 1), MAX_LIMIT)
 
-	include_cancelled = bool(cint(include_cancelled))
+	include_cancelled = _flag(include_cancelled)
 	where, values = _scope(sales_person, cstr(stage).strip() or None, search, include_cancelled)
 	if cursor:
 		try:
