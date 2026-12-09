@@ -244,6 +244,174 @@ def test_a_sales_person_sees_and_comments_on_their_own_drafts_only(cleanup):
 
 
 # --------------------------------------------------------------------------
+# My Orders, stage shortcuts and search (V3 ticket 04)
+# --------------------------------------------------------------------------
+
+def _order_in(cleanup, user, status, **overrides):
+	"""A Sales Order of `user`'s, put in `status` the way the desk would have left it."""
+	name = _submit(cleanup, user, **overrides)
+	frappe.db.set_value("Sales Order", name, "status", status, update_modified=False)
+	return name
+
+
+def _count(page, stage):
+	return next(s["count"] for s in page["stages"] if s["key"] == stage)
+
+
+def _all_rows(user, **kwargs):
+	"""Every row `orders` gives, page by page, and the pages' sizes."""
+	from nhk.api import sales_person
+
+	rows, sizes, cursor = [], [], None
+	while True:
+		page = _as(user, sales_person.orders, cursor=cursor, **kwargs)
+		rows += page["rows"]
+		sizes.append(len(page["rows"]))
+		cursor = page["next_cursor"]
+		if not cursor:
+			return rows, sizes
+
+
+def test_every_sales_order_status_is_in_exactly_one_stage(cleanup):
+	from nhk.api.sales_person import STAGES, stage_of
+
+	options = [o for o in frappe.get_meta("Sales Order").get_field("status").options.split("\n") if o]
+	assert len(options) == 28, options
+	placed = [s for _key, _label, statuses in STAGES for s in statuses]
+	assert sorted(placed) == sorted(options), (set(placed) ^ set(options), len(placed), len(options))
+	assert len(set(placed)) == len(placed), "a status is in two stages"
+	assert [key for key, _l, _s in STAGES] == ["draft", "open", "active", "completed"]
+	assert [stage_of(s) for s in ("Draft", "Approved", "Active", "Closed")] == ["draft", "open", "active", "completed"]
+	assert stage_of("No Such Status") is None
+
+
+def test_orders_lists_each_stage_and_the_counts_match(cleanup):
+	from nhk.api import sales_person
+
+	mine = _sales_users(1)[0]
+	before = _as(mine, sales_person.home)
+	assert [s["key"] for s in before["stages"]] == ["draft", "open", "active", "completed"]
+
+	names = {stage: _order_in(cleanup, mine, status) for stage, status in
+		(("draft", "Draft"), ("open", "Approved"), ("active", "Active"), ("completed", "Completed"))}
+
+	after = _as(mine, sales_person.home)
+	for stage in names:
+		assert _count(after, stage) == _count(before, stage) + 1, (stage, before, after)
+		rows, _ = _all_rows(mine, stage=stage)
+		assert names[stage] in [r.name for r in rows], stage
+		assert {r.stage for r in rows} == {stage}, stage
+		assert len(rows) == _count(after, stage), (stage, len(rows), after)
+		# Only the other stages' new orders stay out of this one.
+		assert not {n for s, n in names.items() if s != stage} & {r.name for r in rows}
+
+	everything, _ = _all_rows(mine)
+	assert {r.name for r in everything} >= set(names.values())
+	assert len(everything) == sum(s["count"] for s in after["stages"])
+
+
+def test_orders_come_newest_first_and_page_by_keyset(cleanup):
+	from nhk.api import sales_person
+
+	mine = _sales_users(1)[0]
+	made = [_order_in(cleanup, mine, "Draft") for _i in range(5)]
+
+	rows, sizes = _all_rows(mine, stage="draft", limit=2)
+	names = [r.name for r in rows]
+	assert len(names) == len(set(names)), "a page repeated an order"
+	assert all(size <= 2 for size in sizes) and sizes[0] == 2 and len(sizes) >= 3, sizes
+	keys = [(str(r.creation), r.name) for r in rows]
+	assert keys == sorted(keys, reverse=True), "not newest first"
+	assert set(made) <= set(names)
+	# An order created mid-scroll does not shift the next page.
+	first = _as(mine, sales_person.orders, stage="draft", limit=2)
+	newer = _order_in(cleanup, mine, "Draft")
+	second = _as(mine, sales_person.orders, stage="draft", limit=2, cursor=first["next_cursor"])
+	assert newer not in [r.name for r in second["rows"]]
+	assert not {r.name for r in first["rows"]} & {r.name for r in second["rows"]}
+
+	try:
+		_as(mine, sales_person.orders, cursor="garbage")
+	except frappe.ValidationError:
+		return
+	raise AssertionError("a bad cursor was accepted")
+
+
+def test_search_finds_my_orders_by_patient_name_mobile_and_id(cleanup):
+	from nhk.api import sales_person
+	from test_order_form import _mobile
+
+	mine = _sales_users(1)[0]
+	tag = uuid.uuid4().hex[:8]
+	mobile = _mobile()
+	name = _order_in(cleanup, mine, "Approved", patient_name="Searchable " + tag, mobile=mobile)
+	other = _order_in(cleanup, mine, "Active", patient_name="Someone Else", mobile=_mobile())
+
+	def found(text, **kw):
+		return [r.name for r in _as(mine, sales_person.orders, search=text, **kw)["rows"]]
+
+	assert found("searchable " + tag) == [name]
+	assert found(mobile) == [name]
+	assert found("+91 " + mobile) == [name]
+	assert found(name) == [name]
+	assert found(name, stage="open") == [name] and found(name, stage="active") == []
+	assert other not in found("Searchable")
+	assert found("%") == [] and found("_") == []
+	# Counts follow the search, whichever stage is listed.
+	page = _as(mine, sales_person.orders, search=mobile, stage="active")
+	assert page["rows"] == [] and _count(page, "open") == 1 and _count(page, "active") == 0, page["stages"]
+	assert _count(_as(mine, sales_person.home, search=mobile), "open") == 1
+
+
+def test_another_sales_persons_orders_never_appear_in_list_counts_or_search(cleanup):
+	from nhk.api import sales_person
+	from test_order_form import _mobile
+
+	mine, theirs = _sales_users(2)
+	tag = uuid.uuid4().hex[:8]
+	mobile = _mobile()
+	before = {u: _as(u, sales_person.home) for u in (mine, theirs)}
+	secrets = [_order_in(cleanup, theirs, status, patient_name="Theirs " + tag, mobile=mobile)
+		for status in ("Draft", "Approved", "Active", "Completed")]
+
+	after_mine = _as(mine, sales_person.home)
+	assert after_mine == before[mine], (before[mine], after_mine)
+	assert [_count(_as(theirs, sales_person.home), s) for s in ("draft", "open", "active", "completed")] == [
+		_count(before[theirs], s) + 1 for s in ("draft", "open", "active", "completed")]
+
+	for text in ("Theirs " + tag, mobile, secrets[0], ""):
+		for stage in (None, "draft", "open", "active", "completed"):
+			page = _as(mine, sales_person.orders, search=text, stage=stage, limit=200)
+			assert not set(secrets) & {r.name for r in page["rows"]}, (text, stage)
+		assert _as(mine, sales_person.home, search=text)["stages"] != [], text
+	assert all(s["count"] == 0 for s in _as(mine, sales_person.home, search=mobile)["stages"])
+	# A cursor pointing into their orders gives nothing of theirs either.
+	row = frappe.db.get_value("Sales Order", secrets[0], ["creation", "name"], as_dict=True)
+	page = _as(mine, sales_person.orders, cursor="%s|%s" % (row.creation, row.name), limit=200)
+	assert not set(secrets) & {r.name for r in page["rows"]}
+	owners = {frappe.db.get_value("Sales Order", r.name, "sales_person") for r in page["rows"]}
+	assert owners <= {sales_person.current_sales_person(mine)}, owners
+
+
+def test_cancelled_orders_are_not_listed_or_counted_and_a_bad_stage_is_refused(cleanup):
+	from nhk.api import sales_person
+
+	mine = _sales_users(1)[0]
+	before = _as(mine, sales_person.home)
+	name = _order_in(cleanup, mine, "Cancelled")
+	frappe.db.set_value("Sales Order", name, "docstatus", 2, update_modified=False)
+
+	assert _as(mine, sales_person.home) == before
+	assert name not in [r.name for r in _all_rows(mine, stage="completed")[0]]
+	assert name not in [r.name for r in _all_rows(mine)[0]]
+	try:
+		_as(mine, sales_person.orders, stage="nonsense")
+	except frappe.ValidationError:
+		return
+	raise AssertionError("an unknown stage was accepted")
+
+
+# --------------------------------------------------------------------------
 # push devices
 # --------------------------------------------------------------------------
 

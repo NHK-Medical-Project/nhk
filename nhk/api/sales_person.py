@@ -16,6 +16,8 @@ than one, is not a Sales Person. Every endpoint resolves the caller first
 unchanged; the rest of the API arrives with the V3 tickets that need it.
 """
 
+import re
+
 import frappe
 from frappe import _
 from frappe.utils import cint, cstr
@@ -25,6 +27,40 @@ ORDER = "Sales Order"
 DEFAULT_LIMIT = 50
 MAX_LIMIT = 200
 MAX_COMMENT = 2000
+
+#: The four stages a Sales Person follows an order through, and the Sales Order
+#: statuses each one holds. The one place this mapping lives (V3 spec: Sales
+#: Person Home and search): the app shows only what `home` and `orders` return.
+#: Every status of the doctype is in exactly one stage; `test_sales_person`
+#: reads the doctype's status options and fails when one is missing or doubled.
+#:
+#: * **Draft** -- not yet submitted by the office.
+#: * **Open** -- submitted, and the product has not reached the patient yet:
+#:   waiting on the office, a technician or a device, or on its way.
+#: * **Active** -- with the patient (rentals in use or due back), or the
+#:   technician's work is done and the order is not yet closed.
+#: * **Completed** -- finished, closed or cancelled. A cancelled order is
+#:   in this stage by its status but is never listed (see `_scope`).
+STAGES = (
+	("draft", "Draft", ("Draft",)),
+	("open", "Open", (
+		"Pending", "Approved", "Order", "Submitted to Office", "On Hold", "To Pay", "To Deliver and Bill",
+		"To Bill", "To Deliver", "Technician Assigned", "Rental Device Assigned", "Ready for Delivery",
+		"DISPATCHED",
+	)),
+	("active", "Active", (
+		"DELIVERED", "Active", "Overdue", "RENEWED", "Ready for Pickup", "Picked Up", "Technician Work Done",
+		"Partially Closed",
+	)),
+	("completed", "Completed", (
+		"Completed", "Closed", "Cancelled", "Sales Completed", "Rental SO Completed", "SO Completed",
+	)),
+)
+
+#: The columns of a row in `orders`.
+_LIST_FIELDS = """so.name, so.customer, so.customer_name, so.customer_mobile_no, so.order_type, so.status,
+	so.docstatus, so.transaction_date, so.delivery_date, so.custom_of_kind, so.custom_of_products,
+	so.custom_of_doctor, so.creation, so.modified"""
 
 
 class NotASalesPerson(frappe.PermissionError):
@@ -101,6 +137,98 @@ def my_orders(status=None, drafts_only=0, limit=DEFAULT_LIMIT):
 		limit=min(cint(limit) or DEFAULT_LIMIT, MAX_LIMIT),
 		ignore_permissions=True,
 	)
+
+
+def stage_of(status):
+	"""The stage key for a Sales Order status, or None for a status the table does not hold."""
+	for key, _label, statuses in STAGES:
+		if status in statuses:
+			return key
+	return None
+
+
+def _scope(sales_person, stage=None, search=""):
+	"""The `where` clause (and values) for the caller's orders: theirs, not cancelled, in `stage`, matching `search`.
+
+	The Sales Person is always part of it: a stage, a search or a cursor can
+	only narrow what the caller owns, never widen it.
+	"""
+	clauses = ["so.sales_person = %(sales_person)s", "so.docstatus < 2"]
+	values = {"sales_person": sales_person}
+	if stage:
+		statuses = next((s for key, _label, s in STAGES if key == stage), None)
+		if statuses is None:
+			frappe.throw(_("Unknown stage {0}.").format(stage))
+		clauses.append("so.status in %(statuses)s")
+		values["statuses"] = list(statuses)
+	if search:
+		matches = ["so.name like %(like)s", "so.customer_name like %(like)s"]
+		# `%` and `_` typed into the search are text, not wildcards.
+		literal = search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+		values["like"] = "%" + literal + "%"
+		digits = re.sub(r"\D", "", search)
+		if len(digits) >= 4:
+			# The last ten digits: a number typed with +91 still matches one stored without it.
+			matches.append("replace(replace(so.customer_mobile_no, ' ', ''), '-', '') like %(digits)s")
+			values["digits"] = "%" + digits[-10:] + "%"
+		clauses.append("(" + " or ".join(matches) + ")")
+	return " and ".join(clauses), values
+
+
+def _stage_counts(sales_person, search=""):
+	"""[{key, label, count}] for the four stages, in order, under `search`."""
+	where, values = _scope(sales_person, None, search)
+	by_status = dict(frappe.db.sql(
+		f"select so.status, count(*) from `tabSales Order` so where {where} group by so.status", values))
+	return [{"key": key, "label": label, "count": sum(by_status.get(s, 0) for s in statuses)}
+		for key, label, statuses in STAGES]
+
+
+@frappe.whitelist()
+def home(search=None):
+	"""The stage shortcuts for Home: the four stages and how many of the caller's orders each holds."""
+	return {"stages": _stage_counts(current_sales_person(), cstr(search).strip())}
+
+
+@frappe.whitelist()
+def orders(stage=None, search=None, cursor=None, limit=DEFAULT_LIMIT):
+	"""One page of the caller's Sales Orders, Draft to Completed, newest first.
+
+	`stage` is a stage key (`STAGES`); without one every stage is listed.
+	`search` matches the Sales Order ID, the patient's name or their mobile
+	number. Pages are keyed on the creation time and name, not offsets, so an
+	order arriving while someone scrolls does not shift the rest. `stages` are
+	the four counts under the same search, whatever stage is listed.
+	"""
+	sales_person = current_sales_person()
+	search = cstr(search).strip()
+	limit = min(max(cint(limit) or DEFAULT_LIMIT, 1), MAX_LIMIT)
+
+	where, values = _scope(sales_person, cstr(stage).strip() or None, search)
+	if cursor:
+		try:
+			after_creation, after_name = cstr(cursor).split("|", 1)
+			frappe.utils.get_datetime(after_creation)
+		except Exception:
+			frappe.throw(_("That page of orders has expired. Pull down to refresh."))
+		where += """ and (so.creation < %(after_creation)s
+			or (so.creation = %(after_creation)s and so.name < %(after_name)s))"""
+		values.update(after_creation=after_creation, after_name=after_name)
+
+	rows = frappe.db.sql(
+		f"""select {_LIST_FIELDS} from `tabSales Order` so where {where}
+		order by so.creation desc, so.name desc limit %(limit)s""",
+		{**values, "limit": limit + 1}, as_dict=True)
+	more = len(rows) > limit
+	rows = rows[:limit]
+	for row in rows:
+		row["stage"] = stage_of(row.status)
+	last = rows[-1] if rows else None
+	return {
+		"rows": rows,
+		"next_cursor": "%s|%s" % (last.creation, last.name) if more else None,
+		"stages": _stage_counts(sales_person, search),
+	}
 
 
 @frappe.whitelist()
