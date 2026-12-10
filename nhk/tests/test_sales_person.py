@@ -486,6 +486,7 @@ def test_pcc_remarks_is_a_change_tracked_field_on_the_sales_order_editable_after
 	assert field.fieldtype in ("Small Text", "Text", "Long Text"), field.fieldtype
 	assert field.allow_on_submit, "Operations must be able to edit it on a submitted order"
 	assert not field.read_only and not field.hidden
+	assert not field.no_copy, "copies of the order (Duplicate) must keep the remarks"
 	assert frappe.db.exists("Custom Field", "Sales Order-" + PCC)
 
 
@@ -564,18 +565,25 @@ def test_pcc_remarks_are_refused_on_another_sales_persons_order(cleanup):
 
 
 def test_pcc_remarks_carry_over_when_an_order_is_copied(cleanup):
-	"""A renewal (`create_renewal_order` in the fork), a desk Amend and a desk Duplicate all start from a copy of
-	the order; the patient's requirements go with it (owner, 2026-12-10)."""
+	"""The patient's requirements go with every copy of the order (owner, 2026-12-10).
+
+	A desk Duplicate copies all but the `no_copy` fields; `ignore_no_copy=False` is that rule on the server.
+	A renewal (`create_renewal_order` in the fork, plain `frappe.copy_doc`) and a desk Amend copy `no_copy`
+	fields too, so they kept the remarks already; the plain copy stays here as a guard.
+	"""
 	from nhk.api import sales_person
 
+	remarks = "Oxygen at night only; call the daughter"
 	mine = _sales_users(1)[0]
 	name = _submit(cleanup, mine)
-	_as(mine, sales_person.set_pcc_remarks, name, "Oxygen at night only; call the daughter")
+	_as(mine, sales_person.set_pcc_remarks, name, remarks)
 	_versions_of(cleanup, name)
+	order = frappe.get_doc("Sales Order", name)
 
-	copy = frappe.copy_doc(frappe.get_doc("Sales Order", name))
-	assert copy.get(PCC) == "Oxygen at night only; call the daughter", copy.get(PCC)
-	assert not frappe.get_meta("Sales Order").get_field(PCC).no_copy
+	duplicate = frappe.copy_doc(order, ignore_no_copy=False)
+	assert duplicate.get(PCC) == remarks, duplicate.get(PCC)
+	renewal = frappe.copy_doc(order)
+	assert renewal.get(PCC) == remarks, renewal.get(PCC)
 
 
 def test_operations_edit_pcc_remarks_in_the_desk_and_the_old_text_is_versioned(cleanup):
