@@ -158,6 +158,32 @@ def test_a_desk_edit_of_the_block_is_put_back_by_the_next_migrate(cleanup):
 # what the page reads
 # --------------------------------------------------------------------------
 
+def test_operations_read_every_draft_with_its_pcc_remarks(cleanup):
+	user = _sales_users(1)[0]
+	with_remarks, without = _submit(cleanup, user), _submit(cleanup, user)
+	frappe.db.set_value("Sales Order", with_remarks, "custom_pcc_remarks", "Call before noon\nGate code 4411")
+	frappe.db.commit()
+
+	rows = {r["name"]: r for r in _as(office_only(), _page_rows)}
+
+	assert rows[with_remarks]["custom_pcc_remarks"] == "Call before noon\nGate code 4411", rows[with_remarks]
+	assert rows[without]["custom_pcc_remarks"] is None, rows[without]
+	assert len(rows) == frappe.db.count("Sales Order", {"docstatus": 0})
+
+
+def test_the_table_has_pcc_remarks_beside_the_sales_order_id(cleanup):
+	block = _shipped("Custom HTML Block")[NAME]
+	headers = re.findall(r"<th>(.*?)</th>", block["html"])
+	assert headers == ["Patient Name", "PCC Remarks", "Number", "Address", "Sales Person", "Category"], headers
+	# The first column carries the Sales Order ID under the patient; the remarks come next.
+	row = block["script"].split('class="nhk-do-row"', 1)[1]
+	cells = re.findall(r"<td\b.*?</td>", row, re.S)
+	assert "nhk-do-order" in cells[0] and "pcc" in cells[1], cells[:2]
+	# Every full-width message row spans all of them.
+	spans = set(re.findall(r'colspan="(\d+)"', block["html"] + block["script"]))
+	assert spans == {str(len(headers))}, spans
+
+
 def test_a_sales_person_still_cannot_read_drafts_through_the_page(cleanup):
 	user, _sales_person = _sales_login(cleanup)
 
