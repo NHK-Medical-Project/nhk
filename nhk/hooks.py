@@ -346,6 +346,14 @@ fixtures = [
 	# V3: the Sales Person's notes for Operations on a Sales Order, written from
 	# the app (nhk.api.sales_person.set_pcc_remarks) or in the desk.
 	{"dt": "Custom Field", "filters": [["name", "in", ["Sales Order-custom_pcc_remarks"]]]},
+	# V3: Operations' Draft Orders workspace and the Custom HTML Block it shows,
+	# which lived only in the database until now. As fixtures, every migrate puts
+	# them back as shipped here, so a desk edit to the block is lost on the next
+	# migrate: change the files instead. The files keep the records' own creation,
+	# owner and child row name, so a migrate re-inserts the same rows; a
+	# `bench export-fixtures` drops those, so re-add them after one.
+	{"dt": "Custom HTML Block", "filters": [["name", "in", ["Draft Orders"]]]},
+	{"dt": "Workspace", "filters": [["name", "in", ["Draft Orders"]]]},
 ]
 
 
