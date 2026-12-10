@@ -679,6 +679,83 @@ def test_order_details_of_a_cancelled_order_say_so_and_give_no_payment(cleanup):
 
 
 # --------------------------------------------------------------------------
+# the Order Form and Sleep Study Form links (V3 ticket 07)
+# --------------------------------------------------------------------------
+
+TOKEN = "custom_order_form_token"
+
+
+def test_form_links_give_a_sales_person_their_own_two_links_and_not_anothers(cleanup):
+	from nhk.api import order_form, sales_person
+
+	mine, theirs = _sales_users(2)
+	my_sp, their_sp = (sales_person.current_sales_person(u) for u in (mine, theirs))
+	my_token = frappe.db.get_value("Sales Person", my_sp, TOKEN)
+	assert my_token, "%s has no order form token: run the patch" % my_sp
+
+	links = _as(mine, sales_person.form_links)
+	# The very links the office copies from the desk's Order Form buttons.
+	assert links == {
+		"order_form": order_form.form_link(my_sp),
+		"sleep_study_form": order_form.form_link(my_sp, form=order_form.SLEEP_STUDY_FORM),
+	}, links
+	assert links["order_form"].endswith("/order-form?token=" + my_token), links
+	assert links["sleep_study_form"].endswith("/order-form?token=%s&form=sleep-study" % my_token), links
+
+	theirs_links = _as(theirs, sales_person.form_links)
+	assert theirs_links["order_form"] == order_form.form_link(their_sp), theirs_links
+	assert my_token not in str(theirs_links), theirs_links
+	# Nothing to ask for: the caller's own links are the only ones it can give.
+	assert not inspect.signature(sales_person.form_links).parameters
+
+
+def test_form_links_never_make_or_replace_a_token(cleanup):
+	from nhk.api import sales_person
+
+	user = _sales_users(1)[0]
+	sp = sales_person.current_sales_person(user)
+	token = frappe.db.get_value("Sales Person", sp, TOKEN)
+	_as(user, sales_person.form_links)
+	_as(user, sales_person.form_links)
+	assert frappe.db.get_value("Sales Person", sp, TOKEN) == token
+
+	# A Sales Person without a token has no links yet; reading does not make one.
+	cleanup.restore("Sales Person", sp, TOKEN)
+	frappe.db.set_value("Sales Person", sp, TOKEN, None, update_modified=False)
+	assert _as(user, sales_person.form_links) == {"order_form": None, "sleep_study_form": None}
+	assert not frappe.db.get_value("Sales Person", sp, TOKEN)
+
+
+def test_a_sales_person_cannot_make_a_new_link_and_an_admin_can(cleanup):
+	from nhk.api import order_form, sales_person
+
+	# Made as V3 makes Sales Person logins: most of the snapshot's older ones
+	# are office staff holding NHK Admin, who may make new links as admins.
+	user, sp = _sales_login(cleanup)
+	token = frappe.db.get_value("Sales Person", sp, TOKEN)
+	assert token, "a new Sales Person got no token"
+
+	for fn in (order_form.new_form_link, order_form.form_link):
+		try:
+			_as(user, fn, sp)
+		except frappe.PermissionError:
+			continue
+		raise AssertionError("a Sales Person reached %s" % fn.__name__)
+	assert frappe.db.get_value("Sales Person", sp, TOKEN) == token
+	assert not [n for n, fn, _ in _endpoints() if "new" in n or "regenerat" in n], _endpoints()
+
+	since = frappe.utils.now_datetime()
+	admin = office_only()
+	new = _as(admin, order_form.new_form_link, sp)
+	for name in frappe.get_all("Comment", filters={"reference_doctype": "Sales Person", "reference_name": sp,
+			"creation": (">=", since)}, pluck="name"):
+		cleanup.add("Comment", name)
+	fresh = frappe.db.get_value("Sales Person", sp, TOKEN)
+	assert fresh != token and new.endswith("token=" + fresh), new
+	assert _as(user, sales_person.form_links)["order_form"] == new
+
+
+# --------------------------------------------------------------------------
 # push devices
 # --------------------------------------------------------------------------
 
