@@ -567,9 +567,10 @@ def test_pcc_remarks_are_refused_on_another_sales_persons_order(cleanup):
 def test_pcc_remarks_carry_over_when_an_order_is_copied(cleanup):
 	"""The patient's requirements go with every copy of the order (owner, 2026-12-10).
 
-	A desk Duplicate copies all but the `no_copy` fields; `ignore_no_copy=False` is that rule on the server.
-	A renewal (`create_renewal_order` in the fork, plain `frappe.copy_doc`) and a desk Amend copy `no_copy`
-	fields too, so they kept the remarks already; the plain copy stays here as a guard.
+	A desk Duplicate copies all but the `no_copy` fields; `ignore_no_copy=False`
+	is that rule on the server. A renewal (`create_renewal_order` in the fork,
+	plain `frappe.copy_doc`) and a desk Amend copy `no_copy` fields too, so they
+	kept the remarks already; the plain copy stays here as a guard.
 	"""
 	from nhk.api import sales_person
 
