@@ -25,12 +25,12 @@ Referrer (mandatory on submit, skipped for the draft).
 **The token says whom it is from** (user, 2026-10-19). Each Sales Person stores
 a random token in `custom_order_form_token`; the office copies the link,
 `/order-form?token=<token>`, from the Sales Person form and can replace the
-token when a link leaks. No login.
+token when a link leaks. No login. A Sales Person reads their own two links in
+the app (`nhk.api.sales_person.form_links`) and cannot replace them.
 
-The sales person app (to come) follows their orders logged in: `my_orders`,
-`order` and `comment`. There, identity is the NHK User → User → Employee →
-Sales Person chain that `NHKUser.on_submit` builds for the `NHK Sales` role
-profile; never roles.
+Logged in, a sales person follows their orders through the Sales Person API
+(`nhk.api.sales_person`), which took over `my_orders`, `order` and `comment`
+from this module in V3.
 """
 
 import secrets
@@ -39,7 +39,7 @@ import frappe
 from frappe import _
 from frappe.email.email_body import get_email, get_message_id
 from frappe.rate_limiter import rate_limit
-from frappe.utils import cint, cstr, get_url, getdate, today
+from frappe.utils import cstr, get_url, getdate, today
 
 ORDER = "Sales Order"
 TOKEN_FIELD = "custom_order_form_token"
@@ -95,10 +95,6 @@ MAX_OTHER_PRODUCTS = 5
 
 SUBMITS_PER_HOUR = 30
 
-DEFAULT_LIMIT = 50
-MAX_LIMIT = 200
-MAX_COMMENT = 2000
-
 
 def choices():
 	"""Every choice the form offers, for the page to draw."""
@@ -109,10 +105,6 @@ def choices():
 		"kind_names": {"rent": RENT, "purchase": PURCHASE, "titration": TITRATION, "diagnostic": DIAGNOSTIC,
 			"nursing": NURSING},
 	}
-
-
-class NotASalesPerson(frappe.PermissionError):
-	"""The session user has no enabled Sales Person record."""
 
 
 class BadFormLink(frappe.PermissionError):
@@ -147,6 +139,18 @@ def form_sales_person(token) -> str:
 
 def _link(token, form=None):
 	return get_url(f"/order-form?token={token}" + (f"&form={form}" if form else ""))
+
+
+def links_of(sales_person) -> dict:
+	"""`sales_person`'s Order Form and Sleep Study Form links, as the desk's buttons copy them.
+
+	Reads only: a Sales Person with no token yet has no links (None), and this
+	never makes or replaces one; only `new_form_link` (admin roles) does that.
+	"""
+	token = frappe.db.get_value("Sales Person", sales_person, TOKEN_FIELD)
+	if not token:
+		return {"order_form": None, "sleep_study_form": None}
+	return {"order_form": _link(token), "sleep_study_form": _link(token, SLEEP_STUDY_FORM)}
 
 
 @frappe.whitelist()
@@ -555,124 +559,3 @@ def refuse_placeholder_on_submit(doc, method=None):
 	if rows:
 		frappe.throw(_("Replace the order form request in row {0} with the actual item before submitting.").format(
 			", ".join(str(i) for i in rows)))
-
-
-# ---------------------------------------------------------------------------
-# following an order (logged in, for the sales person app)
-# ---------------------------------------------------------------------------
-
-def current_sales_person(user: str | None = None) -> str:
-	"""Return the `Sales Person` name for the calling user, or throw NotASalesPerson."""
-	user = user or frappe.session.user
-	if user in ("Guest", "Administrator"):
-		frappe.throw(_("No sales person is linked to {0}.").format(user), NotASalesPerson)
-
-	names = frappe.db.sql(
-		"""
-		select sp.name from `tabSales Person` sp
-		join `tabEmployee` e on e.name = sp.employee
-		where e.user_id = %s and sp.enabled = 1 and sp.is_group = 0
-		limit 2
-		""",
-		user,
-		pluck=True,
-	)
-	if not names:
-		frappe.throw(_("No sales person is linked to {0}.").format(user), NotASalesPerson)
-	if len(names) > 1:
-		# Two Sales Person records on one login would make "whose order is this"
-		# ambiguous. Fail loudly rather than pick one.
-		frappe.throw(_("More than one sales person is linked to {0}. Ask the office to fix it.").format(user),
-			NotASalesPerson)
-	return names[0]
-
-
-def _own_order(name):
-	"""The Sales Order `name`, if it belongs to the caller; else a PermissionError."""
-	sales_person = current_sales_person()
-	order = frappe.db.get_value(ORDER, cstr(name), ["name", "sales_person", "docstatus"], as_dict=True)
-	if not order or order.sales_person != sales_person:
-		frappe.throw(_("Sales Order {0} is not one of yours.").format(name), frappe.PermissionError)
-	return order
-
-
-@frappe.whitelist()
-def my_orders(status=None, drafts_only=0, limit=DEFAULT_LIMIT):
-	"""The caller's Sales Orders, newest first. `drafts_only` keeps those the office has not submitted."""
-	filters = {"sales_person": current_sales_person(), "docstatus": ["<", 2]}
-	if cint(drafts_only):
-		filters["docstatus"] = 0
-	if status:
-		filters["status"] = status
-	return frappe.get_all(
-		ORDER,
-		filters=filters,
-		fields=["name", "customer", "customer_name", "customer_mobile_no", "order_type", "status", "docstatus",
-			"transaction_date", "delivery_date", "custom_of_kind", "custom_of_products", "custom_of_doctor",
-			"modified"],
-		order_by="creation desc",
-		limit=min(cint(limit) or DEFAULT_LIMIT, MAX_LIMIT),
-		ignore_permissions=True,
-	)
-
-
-@frappe.whitelist()
-def order(name):
-	"""One of the caller's Sales Orders: what the form said, its items (no amounts), and its timeline."""
-	_own_order(name)
-	doc = frappe.get_doc(ORDER, name)
-	return {
-		"name": doc.name,
-		"customer": doc.customer,
-		"customer_name": doc.customer_name,
-		"customer_mobile_no": doc.customer_mobile_no,
-		"order_type": doc.order_type,
-		"status": doc.status,
-		"is_draft": doc.docstatus == 0,
-		"transaction_date": doc.transaction_date,
-		"delivery_date": doc.delivery_date,
-		"form": {f.fieldname[len("custom_of_"):]: doc.get(f.fieldname) for f in doc.meta.fields
-			if f.fieldname.startswith("custom_of_") and f.fieldtype not in ("Section Break", "Column Break", "Tab Break")},
-		"items": [{"item_code": i.item_code, "item_name": i.item_name, "description": i.description, "qty": i.qty}
-			for i in doc.items],
-		"timeline": _timeline(doc.name),
-	}
-
-
-@frappe.whitelist(methods=["POST"])
-def comment(name, text):
-	"""Add the caller's comment to one of their Sales Orders; it shows on the desk timeline."""
-	_own_order(name)
-	text = cstr(text).strip()
-	if not text:
-		frappe.throw(_("Write a comment first."))
-	if len(text) > MAX_COMMENT:
-		frappe.throw(_("A comment is at most {0} characters.").format(MAX_COMMENT))
-
-	added = frappe.get_doc(ORDER, name).add_comment("Comment", frappe.utils.escape_html(text))
-	return {"name": added.name, "creation": added.creation}
-
-
-def _timeline(name):
-	"""Comments and status changes on the order, oldest first."""
-	entries = [
-		{"kind": "comment", "at": c.creation, "by": frappe.utils.get_fullname(c.owner), "text": c.content}
-		for c in frappe.get_all(
-			"Comment",
-			filters={"reference_doctype": ORDER, "reference_name": name, "comment_type": "Comment"},
-			fields=["creation", "owner", "content"],
-			ignore_permissions=True,
-		)
-	]
-	for v in frappe.get_all(
-		"Version",
-		filters={"ref_doctype": ORDER, "docname": name},
-		fields=["creation", "owner", "data"],
-		ignore_permissions=True,
-	):
-		for field, old, new in (frappe.parse_json(v.data) or {}).get("changed", []):
-			if field in ("status", "docstatus"):
-				entries.append({"kind": "status", "at": v.creation, "by": frappe.utils.get_fullname(v.owner),
-					"field": field, "from": old, "to": new})
-	entries.sort(key=lambda e: e["at"])
-	return entries

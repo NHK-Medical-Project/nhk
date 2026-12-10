@@ -21,6 +21,7 @@ sys.path.insert(0, __file__.rsplit("/", 1)[0])
 
 from nhk.api import order_form as _order_form
 from nhk.api.order_form import TOKEN_FIELD
+from nhk.api.sales_person import current_sales_person
 
 #: The harness commits, so a real copy would reach the office's inboxes:
 #: submissions record the copy they would queue, and mail is captured.
@@ -72,9 +73,7 @@ def _as(user, fn, *args, **kwargs):
 
 def _token(user):
 	"""The sales person behind `user`, and their stored token."""
-	from nhk.api import order_form
-
-	sp = order_form.current_sales_person(user)
+	sp = current_sales_person(user)
 	token = frappe.db.get_value("Sales Person", sp, TOKEN_FIELD)
 	assert token, "%s has no order form token: run the patch" % sp
 	return sp, token
@@ -204,7 +203,7 @@ def test_a_rent_request_is_a_draft_sales_order_holding_every_answer(cleanup):
 
 	so = frappe.get_doc("Sales Order", name)
 	assert (so.docstatus, so.order_type, so.custom_from_order_form) == (0, "Rental", 1), (so.docstatus, so.order_type)
-	assert so.sales_person == order_form.current_sales_person(user), so.sales_person
+	assert so.sales_person == current_sales_person(user), so.sales_person
 	assert not so.custom_referrer, "the referrer is confidential to the form"
 	assert so.custom_of_doctor == "Dr Test, Test Hospital", so.custom_of_doctor
 	assert (so.customer_mobile_no, so.delivery_address, so.permanent_address) == (mobile, "1 Test Street", "2 Home Road")
@@ -388,7 +387,7 @@ def test_the_copy_goes_to_the_admin_settings_recipients_with_every_answer(cleanu
 	assert mail["Message-Id"], "Gmail needs a Message-Id"
 	body = mail.get_body(("html",)).get_content()
 	for text in ("&lt;b&gt;Copy&lt;/b&gt; Test", "Dr Test, Test Hospital", "Rent: Oxygen Concentrator, 7 days",
-			"Ring twice<br>Gate 2", order_form.current_sales_person(enabled)):
+			"Ring twice<br>Gate 2", current_sales_person(enabled)):
 		assert text in body, text
 	assert "<b>Copy</b>" not in body, "the public form's input must be escaped"
 	(pdf,) = list(mail.iter_attachments())
@@ -402,38 +401,6 @@ def test_no_recipients_or_no_order_sends_nothing(cleanup):
 	name = _submit(cleanup, _sales_users(1)[0])
 	assert _copy_with([], name) == []
 	assert _copy_with([_sales_users(1)[0]], "SAL-ORD-NO-SUCH-ORDER") == []
-
-
-# --------------------------------------------------------------------------
-# following an order (logged in)
-# --------------------------------------------------------------------------
-
-def test_a_sales_person_sees_and_comments_on_their_own_drafts_only(cleanup):
-	from nhk.api import order_form
-
-	mine, theirs = _sales_users(2)
-	name = _submit(cleanup, mine)
-
-	assert name in [o.name for o in _as(mine, order_form.my_orders, drafts_only=1)]
-	assert name not in [o.name for o in _as(theirs, order_form.my_orders)]
-
-	_as(mine, order_form.comment, name, "<b>Patient prefers morning</b>")
-	last = _as(mine, order_form.order, name)["timeline"][-1]
-	assert last["text"] == "&lt;b&gt;Patient prefers morning&lt;/b&gt;", last
-
-	for fn, args in ((order_form.order, (name,)), (order_form.comment, (name, "hello"))):
-		try:
-			_as(theirs, fn, *args)
-		except frappe.PermissionError:
-			continue
-		raise AssertionError("another sales person reached %s" % fn.__name__)
-
-	for user in ("Guest", "Administrator"):
-		try:
-			_as(user, order_form.my_orders)
-		except order_form.NotASalesPerson:
-			continue
-		raise AssertionError("%s followed a sales person's orders" % user)
 
 
 if __name__ == "__main__":
