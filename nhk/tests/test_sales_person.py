@@ -15,6 +15,8 @@ import uuid
 
 import frappe
 
+from nhk.api.order_form import TOKEN_FIELD
+
 sys.path.insert(0, __file__.rsplit("/", 1)[0])
 
 # Importing it also captures the order form's mail, as its own tests do.
@@ -682,15 +684,13 @@ def test_order_details_of_a_cancelled_order_say_so_and_give_no_payment(cleanup):
 # the Order Form and Sleep Study Form links (V3 ticket 07)
 # --------------------------------------------------------------------------
 
-TOKEN = "custom_order_form_token"
-
 
 def test_form_links_give_a_sales_person_their_own_two_links_and_not_anothers(cleanup):
 	from nhk.api import order_form, sales_person
 
 	mine, theirs = _sales_users(2)
 	my_sp, their_sp = (sales_person.current_sales_person(u) for u in (mine, theirs))
-	my_token = frappe.db.get_value("Sales Person", my_sp, TOKEN)
+	my_token = frappe.db.get_value("Sales Person", my_sp, TOKEN_FIELD)
 	assert my_token, "%s has no order form token: run the patch" % my_sp
 
 	links = _as(mine, sales_person.form_links)
@@ -714,16 +714,16 @@ def test_form_links_never_make_or_replace_a_token(cleanup):
 
 	user = _sales_users(1)[0]
 	sp = sales_person.current_sales_person(user)
-	token = frappe.db.get_value("Sales Person", sp, TOKEN)
+	token = frappe.db.get_value("Sales Person", sp, TOKEN_FIELD)
 	_as(user, sales_person.form_links)
 	_as(user, sales_person.form_links)
-	assert frappe.db.get_value("Sales Person", sp, TOKEN) == token
+	assert frappe.db.get_value("Sales Person", sp, TOKEN_FIELD) == token
 
 	# A Sales Person without a token has no links yet; reading does not make one.
-	cleanup.restore("Sales Person", sp, TOKEN)
-	frappe.db.set_value("Sales Person", sp, TOKEN, None, update_modified=False)
+	cleanup.restore("Sales Person", sp, TOKEN_FIELD)
+	frappe.db.set_value("Sales Person", sp, TOKEN_FIELD, None, update_modified=False)
 	assert _as(user, sales_person.form_links) == {"order_form": None, "sleep_study_form": None}
-	assert not frappe.db.get_value("Sales Person", sp, TOKEN)
+	assert not frappe.db.get_value("Sales Person", sp, TOKEN_FIELD)
 
 
 def test_a_sales_person_cannot_make_a_new_link_and_an_admin_can(cleanup):
@@ -732,7 +732,7 @@ def test_a_sales_person_cannot_make_a_new_link_and_an_admin_can(cleanup):
 	# Made as V3 makes Sales Person logins: most of the snapshot's older ones
 	# are office staff holding NHK Admin, who may make new links as admins.
 	user, sp = _sales_login(cleanup)
-	token = frappe.db.get_value("Sales Person", sp, TOKEN)
+	token = frappe.db.get_value("Sales Person", sp, TOKEN_FIELD)
 	assert token, "a new Sales Person got no token"
 
 	for fn in (order_form.new_form_link, order_form.form_link):
@@ -741,7 +741,7 @@ def test_a_sales_person_cannot_make_a_new_link_and_an_admin_can(cleanup):
 		except frappe.PermissionError:
 			continue
 		raise AssertionError("a Sales Person reached %s" % fn.__name__)
-	assert frappe.db.get_value("Sales Person", sp, TOKEN) == token
+	assert frappe.db.get_value("Sales Person", sp, TOKEN_FIELD) == token
 	assert not [n for n, fn, _ in _endpoints() if "new" in n or "regenerat" in n], _endpoints()
 
 	since = frappe.utils.now_datetime()
@@ -750,7 +750,7 @@ def test_a_sales_person_cannot_make_a_new_link_and_an_admin_can(cleanup):
 	for name in frappe.get_all("Comment", filters={"reference_doctype": "Sales Person", "reference_name": sp,
 			"creation": (">=", since)}, pluck="name"):
 		cleanup.add("Comment", name)
-	fresh = frappe.db.get_value("Sales Person", sp, TOKEN)
+	fresh = frappe.db.get_value("Sales Person", sp, TOKEN_FIELD)
 	assert fresh != token and new.endswith("token=" + fresh), new
 	assert _as(user, sales_person.form_links)["order_form"] == new
 

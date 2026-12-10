@@ -148,10 +148,9 @@ def links_of(sales_person) -> dict:
 	never makes or replaces one; only `new_form_link` (admin roles) does that.
 	"""
 	token = frappe.db.get_value("Sales Person", sales_person, TOKEN_FIELD)
-	return {
-		"order_form": _link(token) if token else None,
-		"sleep_study_form": _link(token, SLEEP_STUDY_FORM) if token else None,
-	}
+	if not token:
+		return {"order_form": None, "sleep_study_form": None}
+	return {"order_form": _link(token), "sleep_study_form": _link(token, SLEEP_STUDY_FORM)}
 
 
 @frappe.whitelist()
