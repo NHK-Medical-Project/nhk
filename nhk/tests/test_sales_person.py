@@ -563,6 +563,21 @@ def test_pcc_remarks_are_refused_on_another_sales_persons_order(cleanup):
 	assert _pcc_changes(cleanup, name) == [], _pcc_changes(cleanup, name)
 
 
+def test_pcc_remarks_carry_over_when_an_order_is_copied(cleanup):
+	"""A renewal (`create_renewal_order` in the fork), a desk Amend and a desk Duplicate all start from a copy of
+	the order; the patient's requirements go with it (owner, 2026-12-10)."""
+	from nhk.api import sales_person
+
+	mine = _sales_users(1)[0]
+	name = _submit(cleanup, mine)
+	_as(mine, sales_person.set_pcc_remarks, name, "Oxygen at night only; call the daughter")
+	_versions_of(cleanup, name)
+
+	copy = frappe.copy_doc(frappe.get_doc("Sales Order", name))
+	assert copy.get(PCC) == "Oxygen at night only; call the daughter", copy.get(PCC)
+	assert not frappe.get_meta("Sales Order").get_field(PCC).no_copy
+
+
 def test_operations_edit_pcc_remarks_in_the_desk_and_the_old_text_is_versioned(cleanup):
 	from nhk.api import sales_person
 

@@ -9,10 +9,10 @@
   "fieldtype": "Small Text",
   "insert_after": "created_by",
   "label": "PCC Remarks",
-  "modified": "2026-12-09 18:00:00.000000",
+  "modified": "2026-12-10 10:00:00.000000",
   "module": "nhk",
   "name": "Sales Order-custom_pcc_remarks",
-  "no_copy": 1,
+  "no_copy": 0,
   "print_hide": 1,
   "translatable": 0
  }
