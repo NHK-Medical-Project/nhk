@@ -25,6 +25,7 @@ from frappe import _
 from frappe.utils import cint, cstr, escape_html, flt, formatdate, getdate, today
 
 from nhk.api.order_form import links_of
+from nhk.api.revenue import parse_month, sales_person_rows
 
 ORDER = "Sales Order"
 
@@ -384,6 +385,26 @@ def _timeline(name):
 					"by": frappe.utils.get_fullname(v.owner), "field": field, "from": old, "to": new})
 	entries.sort(key=lambda e: e["at"])
 	return entries
+
+
+# ---------------------------------------------------------------------------
+# the revenue card
+# ---------------------------------------------------------------------------
+
+@frappe.whitelist()
+def revenue(month=None):
+	"""The caller's revenue card for one month (`YYYY-MM`, this month if None).
+
+	The figures are the Sales Person Doctor Monthly report's own row for the
+	caller and the month (`nhk.api.revenue`): count and amount of each of the
+	six kinds, then the total count and amount, paid and unpaid. No commission.
+	"""
+	sales_person = current_sales_person()
+	year, number = parse_month(month)
+	# The report gives a chosen Sales Person exactly one row, zeros included.
+	(row,) = sales_person_rows(year, number, sales_person)
+	return {"month": f"{year}-{number:02d}",
+		**{k: v for k, v in row.items() if k not in ("sales_person", "label")}}
 
 
 # ---------------------------------------------------------------------------
