@@ -343,6 +343,67 @@ def test_operations_see_the_mark_on_the_order_and_a_copy_of_it_does_not_keep_it(
 	assert not copy.get(POSSIBLE_DUPLICATE), "a copied order still claims to be a possible duplicate"
 
 
+def _write_order(name, **values):
+	"""Set fields on a Sales Order directly, as the office's later steps would leave them."""
+	frappe.db.set_value("Sales Order", name, values, update_modified=False)
+
+
+def test_a_renewal_clears_the_mark_and_an_amendment_keeps_it(cleanup):
+	"""Owner, 2026-12-11: a renewal is the same patient's next period, already checked;
+	an Amend is the same order again."""
+	from erpnext.selling.doctype.sales_order.sales_order import create_renewal_order
+
+	user = _sales_users(1)[0]
+	mobile = _mobile()
+	_a_day_ago(_submit(cleanup, user, mobile=mobile, patient_name="Renew One"))
+	marked = _submit(cleanup, user, mobile=mobile, patient_name="Renew Two")
+	assert _customer_and_flag(marked)[1] == 1
+	# Renew needs what the office sets before submitting: the Referrer.
+	referrer = frappe.get_meta("Sales Order").get_field("custom_referrer").options
+	_write_order(marked, custom_referrer=frappe.db.get_value(referrer, {}, "name"))
+
+	renewal = cleanup.add("Sales Order", create_renewal_order(marked))
+	assert frappe.db.get_value("Sales Order", renewal, "previous_order_id") == marked
+	assert _customer_and_flag(renewal)[1] == 0, "the renewal still claims to be a possible duplicate"
+
+	# The desk's Amend copies every field, `no_copy` ones too, and records the order it amends;
+	# it has no server method, so the copy is made here as the desk makes it.
+	amendment = frappe.copy_doc(frappe.get_doc("Sales Order", marked))
+	amendment.amended_from = marked
+	amendment.flags.ignore_mandatory = True
+	amendment.insert(ignore_permissions=True)
+	cleanup.add("Sales Order", amendment.name)
+	assert _customer_and_flag(amendment.name)[1] == 1, "the amendment lost the mark"
+
+
+def test_a_cancelled_earlier_order_does_not_block_a_new_form(cleanup):
+	"""Owner, 2026-12-11: only orders still standing count towards the 24 hours."""
+	from nhk.api import order_form
+
+	user = _sales_users(1)[0]
+	mobile = _mobile()
+
+	cancelled = _submit(cleanup, user, mobile=mobile, patient_name="Cancelled Before")
+	cleanup.restore("Sales Order", cancelled, "docstatus")  # a submitted order cannot be deleted
+	# Each rule on its own: here a cancelled order whose status was never moved on.
+	_write_order(cancelled, docstatus=2)
+	second = _submit(cleanup, user, mobile=mobile, patient_name="Cancelled Before")
+
+	# A draft the office set to Cancelled without submitting it.
+	_write_order(second, status="Cancelled")
+	standing = _submit(cleanup, user, mobile=mobile, patient_name="Cancelled Before")
+
+	# Any other earlier order still counts, submitted or not.
+	cleanup.restore("Sales Order", standing, "docstatus")
+	_write_order(standing, docstatus=1, status="Approved")
+	try:
+		_as("Guest", order_form.submit, _token(user)[1], _answers(mobile=mobile))
+	except order_form.AlreadySubmitted:
+		pass
+	else:
+		raise AssertionError("an order still standing did not count towards the 24 hours")
+
+
 def test_a_second_submission_within_24_hours_through_the_same_link_is_refused(cleanup):
 	from nhk.api import order_form
 

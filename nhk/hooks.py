@@ -151,6 +151,8 @@ doc_events = {
 	# core with `db.set_value`; this records the completion time on them.
 	"Sales Order": {
 		"on_update_after_submit": "nhk.api.visits.stamp_visits_closed_by_the_order",
+		# A renewal of an order the form marked as a possible duplicate is not marked.
+		"before_insert": "nhk.api.order_form.renewal_drops_possible_duplicate",
 		# A draft from the public order form books its products against a
 		# placeholder Item; the office must swap in the real Items first.
 		"before_submit": [

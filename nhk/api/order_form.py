@@ -523,15 +523,24 @@ def _time(value, label):
 def _refuse_a_repeat(sales_person, mobile):
 	"""Throw AlreadySubmitted if `mobile` sent `sales_person`'s form in the last REPEAT_HOURS.
 
-	Any earlier order from the form counts, whatever the office has done with it
-	since and whoever the patient was. Locking the Sales Person row until the
+	Any earlier order from the form counts, whoever the patient was, unless it is
+	cancelled (submitted and cancelled, or a draft set to Cancelled; owner,
+	2026-12-11). Locking the Sales Person row until the
 	order is committed makes two taps at once wait for each other, so the second
 	sees the first.
 	"""
 	frappe.db.get_value("Sales Person", sales_person, "name", for_update=True)
 	since = add_to_date(now_datetime(), hours=-REPEAT_HOURS)
-	if frappe.db.exists(ORDER, {"sales_person": sales_person, "custom_from_order_form": 1,
-			"custom_of_mobile": mobile, "creation": (">", since)}):
+	# A blank status (old data) is not Cancelled, so such an order still counts.
+	if frappe.db.sql(
+		"""
+		select name from `tabSales Order`
+		where sales_person = %s and custom_from_order_form = 1 and custom_of_mobile = %s and creation > %s
+			and docstatus != 2 and ifnull(status, '') != 'Cancelled'
+		limit 1
+		""",
+		(sales_person, mobile, since),
+	):
 		frappe.throw(
 			_("We have already received a request from this mobile number in the last {0} hours. "
 				"There is no need to send it again: NHK Medical will contact you. "
@@ -591,6 +600,20 @@ def _customer_for(a):
 	customer.flags.ignore_permissions = True
 	customer.insert()
 	return customer.name, int(bool(same_mobile))
+
+
+def renewal_drops_possible_duplicate(doc, method=None):
+	"""`before_insert` on Sales Order: a renewal is not marked a possible duplicate.
+
+	Renew (`create_renewal_order` in the fork) copies every field of the order,
+	`no_copy` ones too. A renewal is the same patient's next period, checked when
+	the first order was, so the mark is cleared (owner, 2026-12-11). A renewal is an
+	order with `previous_order_id`, as in `nhk.api.order_steps`. An Amend
+	(`amended_from`) is the same order again and keeps the mark; a desk Duplicate
+	drops it already, as the field is `no_copy`.
+	"""
+	if doc.get("previous_order_id") and not doc.get("amended_from"):
+		doc.set(POSSIBLE_DUPLICATE, 0)
 
 
 def refuse_placeholder_on_submit(doc, method=None):
