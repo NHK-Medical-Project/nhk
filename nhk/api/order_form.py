@@ -8,7 +8,13 @@ form is the Diagnostic Study → Sleep Study branch of this one.
 A submission is a **draft Sales Order** (docstatus 0) with `sales_person` set,
 so the Sales Order list is the one common sheet every form feeds. Every answer
 is stored on the order, in the *Order Form* tab (`custom_of_*` fields, patch
-`add_order_form_fields`). The patient is a Customer, matched by mobile.
+`add_order_form_fields`). The patient is a Customer, matched by mobile and
+name (see `_customer_for`).
+
+**One submission a day per phone and link** (V3 ticket 08). A second
+submission with the same mobile through the same Sales Person's link within
+REPEAT_HOURS is refused with AlreadySubmitted, so repeated taps make no repeated
+drafts. The per-IP rate limit on `submit` stays as well.
 
 **Items without amounts.** NHK's Items are mostly single serial-numbered
 devices that the office assigns later, so the form offers the Google Forms'
@@ -38,7 +44,7 @@ import frappe
 from frappe import _
 from frappe.email.email_body import get_email, get_message_id
 from frappe.rate_limiter import rate_limit
-from frappe.utils import cstr, get_url, getdate, today
+from frappe.utils import add_to_date, cstr, get_url, getdate, now_datetime, today
 
 ORDER = "Sales Order"
 TOKEN_FIELD = "custom_order_form_token"
@@ -93,6 +99,13 @@ MAX_LONG_TEXT = 1000
 MAX_OTHER_PRODUCTS = 5
 
 SUBMITS_PER_HOUR = 30
+#: A mobile number sends one Sales Person's form once in this many hours.
+REPEAT_HOURS = 24
+#: The office's numbers, as the form's header gives them.
+SUPPORT_NUMBERS = "8884880013 or 8884880024"
+
+#: The Sales Order check set when the form made a new Customer on a mobile another one already has.
+POSSIBLE_DUPLICATE = "custom_possible_duplicate"
 
 
 def choices():
@@ -108,6 +121,10 @@ def choices():
 
 class BadFormLink(frappe.PermissionError):
 	"""The form link's token matches no enabled Sales Person."""
+
+
+class AlreadySubmitted(frappe.ValidationError):
+	"""This mobile number sent this Sales Person's form within REPEAT_HOURS."""
 
 
 # ---------------------------------------------------------------------------
@@ -180,11 +197,14 @@ def submit(token, form):
 	"""
 	sales_person = form_sales_person(token)
 	answers = _read(frappe.parse_json(form) if isinstance(form, str) else form)
+	_refuse_a_repeat(sales_person, answers.mobile)
 	requested = _requested(answers)
+	customer, possible_duplicate = _customer_for(answers)
 
 	order = frappe.new_doc(ORDER)
 	order.update({
-		"customer": _customer_for(answers),
+		"customer": customer,
+		POSSIBLE_DUPLICATE: possible_duplicate,
 		"order_type": KINDS[answers.kind],
 		"transaction_date": today(),
 		"delivery_date": answers.study_date or getdate(today()),
@@ -500,30 +520,63 @@ def _time(value, label):
 		frappe.throw(_("{0} is not a time.").format(label))
 
 
+def _refuse_a_repeat(sales_person, mobile):
+	"""Throw AlreadySubmitted if `mobile` sent `sales_person`'s form in the last REPEAT_HOURS.
+
+	Any earlier order from the form counts, whatever the office has done with it
+	since and whoever the patient was. Locking the Sales Person row until the
+	order is committed makes two taps at once wait for each other, so the second
+	sees the first.
+	"""
+	frappe.db.get_value("Sales Person", sales_person, "name", for_update=True)
+	since = add_to_date(now_datetime(), hours=-REPEAT_HOURS)
+	if frappe.db.exists(ORDER, {"sales_person": sales_person, "custom_from_order_form": 1,
+			"custom_of_mobile": mobile, "creation": (">", since)}):
+		frappe.throw(
+			_("We have already received a request from this mobile number in the last {0} hours. "
+				"There is no need to send it again: NHK Medical will contact you. "
+				"To change anything, call {1}.").format(REPEAT_HOURS, SUPPORT_NUMBERS),
+			AlreadySubmitted, title=_("Already received"))
+
+
+def _name_key(name):
+	"""`name` as the form compares names: case and spaces do not count."""
+	return " ".join(cstr(name).split()).casefold()
+
+
 def _customer_for(a):
-	"""The Customer for this patient: the one with this mobile, or a new one.
+	"""(Customer, possible duplicate) for this patient.
+
+	The Customer with this mobile and this name (`_name_key`; the newest, should
+	there be two), else a new one. When another Customer already has the mobile
+	under a different name -- family members often share a phone -- the patients
+	are not merged: the new Customer is made and the order is marked a possible
+	duplicate for Operations to check. Existing Customers are never renamed.
 
 	A Sales Order fetches `customer_mobile_no`, `delivery_address` and
 	`permanent_address` from the Customer on every save, so a new patient's are
 	set there; an existing patient's blank ones are filled in. What the form
 	said is on the order in `custom_of_*` either way.
 	"""
-	existing = frappe.db.sql(
+	same_mobile = frappe.db.sql(
 		"""
-		select name, delivery_address, permanent_address, alternate_mobile_no from `tabCustomer`
+		select name, customer_name, delivery_address, permanent_address, alternate_mobile_no
+		from `tabCustomer`
 		where disabled = 0 and replace(replace(mobile_number, ' ', ''), '+91', '') = %s
-		order by modified desc limit 1
+		order by modified desc
 		""",
 		a.mobile,
 		as_dict=True,
 	)
+	patient = _name_key(a.patient_name)
+	existing = next((c for c in same_mobile if _name_key(c.customer_name) == patient), None)
 	details = {"delivery_address": a.delivery_address, "permanent_address": a.permanent_address,
 		"alternate_mobile_no": a.alternate_mobile or a.whatsapp}
 	if existing:
-		blank = {k: v for k, v in details.items() if v and not cstr(existing[0].get(k)).strip()}
+		blank = {k: v for k, v in details.items() if v and not cstr(existing.get(k)).strip()}
 		if blank:
-			frappe.db.set_value("Customer", existing[0].name, blank)
-		return existing[0].name
+			frappe.db.set_value("Customer", existing.name, blank)
+		return existing.name, 0
 
 	customer = frappe.get_doc({
 		"doctype": "Customer",
@@ -537,7 +590,7 @@ def _customer_for(a):
 	})
 	customer.flags.ignore_permissions = True
 	customer.insert()
-	return customer.name
+	return customer.name, int(bool(same_mobile))
 
 
 def refuse_placeholder_on_submit(doc, method=None):

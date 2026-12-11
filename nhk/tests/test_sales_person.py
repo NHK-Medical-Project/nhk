@@ -365,14 +365,16 @@ def test_search_finds_my_orders_by_patient_name_mobile_and_id(cleanup):
 
 def test_another_sales_persons_orders_never_appear_in_list_counts_or_search(cleanup):
 	from nhk.api import sales_person
-	from test_order_form import _mobile
+	from test_order_form import _a_day_ago, _mobile
 
 	mine, theirs = _sales_users(2)
 	tag = uuid.uuid4().hex[:8]
 	mobile = _mobile()
 	before = {u: _as(u, sales_person.home) for u in (mine, theirs)}
-	secrets = [_order_in(cleanup, theirs, status, patient_name="Theirs " + tag, mobile=mobile)
-		for status in ("Draft", "Approved", "Active", "Completed")]
+	secrets = []
+	for status in ("Draft", "Approved", "Active", "Completed"):
+		secrets.append(_order_in(cleanup, theirs, status, patient_name="Theirs " + tag, mobile=mobile))
+		_a_day_ago(secrets[-1])  # the form takes one submission a day per mobile and link
 
 	after_mine = _as(mine, sales_person.home)
 	assert after_mine == before[mine], (before[mine], after_mine)

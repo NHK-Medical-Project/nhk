@@ -20,7 +20,7 @@ import frappe
 sys.path.insert(0, __file__.rsplit("/", 1)[0])
 
 from nhk.api import order_form as _order_form
-from nhk.api.order_form import TOKEN_FIELD
+from nhk.api.order_form import POSSIBLE_DUPLICATE, TOKEN_FIELD
 from nhk.api.sales_person import current_sales_person
 
 #: The harness commits, so a real copy would reach the office's inboxes:
@@ -265,13 +265,144 @@ def test_purchase_titration_and_nursing_each_book_their_request(cleanup):
 		assert so.custom_of_products.splitlines() == lines, (kind, so.custom_of_products)
 
 
-def test_the_same_mobile_reuses_the_patient(cleanup):
+
+
+def _a_day_ago(name):
+	"""Make the order look as if it came in just over 24 hours ago."""
+	frappe.db.set_value("Sales Order", name, "creation",
+		frappe.utils.add_to_date(frappe.utils.now_datetime(), hours=-25), update_modified=False)
+
+
+def _customer_and_flag(name):
+	return frappe.db.get_value("Sales Order", name, ["customer", POSSIBLE_DUPLICATE])
+
+
+def test_the_mobile_number_is_required_on_both_forms(cleanup):
+	from nhk.api import order_form
+
+	token = _token(_sales_users(1)[0])[1]
+	for answers in (_answers(mobile=""), _answers(mobile="  "), _sleep_study(mobile="")):
+		try:
+			_as("Guest", order_form.submit, token, answers)
+		except frappe.ValidationError as exc:
+			assert "Mobile number is required" in str(exc), exc
+			continue
+		raise AssertionError("accepted a form without a mobile number: %s" % answers["kind"])
+
+
+def test_the_same_mobile_and_name_reuses_the_patient(cleanup):
 	user = _sales_users(1)[0]
 	mobile = _mobile()
-	first = _submit(cleanup, user, mobile=mobile)
-	second = _submit(cleanup, user, mobile="+91 " + mobile, patient_name="Someone Else")
-	customers = {frappe.db.get_value("Sales Order", n, "customer") for n in (first, second)}
-	assert len(customers) == 1, customers
+	first = _submit(cleanup, user, mobile=mobile, patient_name="Lakshmi Devi")
+	_a_day_ago(first)
+	# Case and spaces do not make a different patient; neither does the +91.
+	second = _submit(cleanup, user, mobile="+91 " + mobile, patient_name="  lakshmi   DEVI ")
+	(customer, flag), (again, again_flag) = _customer_and_flag(first), _customer_and_flag(second)
+	assert again == customer, (customer, again)
+	assert (flag, again_flag) == (0, 0), (flag, again_flag)
+	assert frappe.db.get_value("Customer", customer, "customer_name") == "Lakshmi Devi", "Customer renamed"
+
+
+def test_the_same_mobile_with_another_name_is_a_new_patient_and_a_possible_duplicate(cleanup):
+	user = _sales_users(1)[0]
+	mobile = _mobile()
+	first = _submit(cleanup, user, mobile=mobile, patient_name="Ravi Kumar")
+	_a_day_ago(first)
+	existing = frappe.get_doc("Customer", _customer_and_flag(first)[0])
+
+	second = _submit(cleanup, user, mobile=mobile, patient_name="Sita Kumar")  # the wife, on his phone
+
+	customer, flag = _customer_and_flag(second)
+	assert customer != existing.name, "two patients were merged on one mobile"
+	new = frappe.db.get_value("Customer", customer, ["customer_name", "mobile_number"])
+	assert new == ("Sita Kumar", mobile), new
+	assert flag == 1, "the draft is not marked as a possible duplicate"
+	assert _customer_and_flag(first)[1] == 0, "the first patient's order was marked"
+	# The existing Customer is left as it was.
+	assert frappe.get_doc("Customer", existing.name).as_dict() == existing.as_dict()
+
+	# Next time she is found by mobile and name: her Customer again, and not marked,
+	# since only a new Customer on a shared mobile is a possible duplicate.
+	_a_day_ago(second)
+	third = _submit(cleanup, user, mobile=mobile, patient_name="Sita Kumar")
+	assert _customer_and_flag(third) == (customer, 0), _customer_and_flag(third)
+
+
+def test_operations_see_the_mark_on_the_order_and_a_copy_of_it_does_not_keep_it(cleanup):
+	user = _sales_users(1)[0]
+	mobile = _mobile()
+	_a_day_ago(_submit(cleanup, user, mobile=mobile, patient_name="Mark One"))
+	marked = frappe.get_doc("Sales Order", _submit(cleanup, user, mobile=mobile, patient_name="Mark Two"))
+
+	field = marked.meta.get_field(POSSIBLE_DUPLICATE)
+	assert (field.label, marked.get(POSSIBLE_DUPLICATE)) == ("Possible Duplicate", 1), (field.label, marked)
+	assert not field.hidden
+	# The desk's Duplicate copies all but the `no_copy` fields (`ignore_no_copy=False` is that rule on the
+	# server); the copy is not a form submission, so it is not marked.
+	copy = frappe.copy_doc(marked, ignore_no_copy=False)
+	assert not copy.get(POSSIBLE_DUPLICATE), "a copied order still claims to be a possible duplicate"
+
+
+def test_a_second_submission_within_24_hours_through_the_same_link_is_refused(cleanup):
+	from nhk.api import order_form
+
+	user, other_user = _sales_users(2)
+	mobile = _mobile()
+	first = _submit(cleanup, user, mobile=mobile, patient_name="Repeat Tap")
+	orders = frappe.db.count("Sales Order", {"custom_of_mobile": mobile})
+
+	# Same patient, or someone else on that phone, or the mobile written another way: refused.
+	for again in (_answers(mobile=mobile, patient_name="Repeat Tap"), _answers(mobile="+91 " + mobile),
+			_sleep_study(mobile=mobile)):
+		try:
+			_as("Guest", order_form.submit, _token(user)[1], again)
+		except order_form.AlreadySubmitted as exc:
+			message = str(exc)
+		else:
+			raise AssertionError("a second submission within 24 hours made a second draft")
+	assert "already received" in message and "last 24 hours" in message, message
+	assert frappe.db.count("Sales Order", {"custom_of_mobile": mobile}) == orders, "a refusal left an order"
+
+	# Through another Sales Person's link it goes through.
+	theirs = _submit(cleanup, other_user, mobile=mobile, patient_name="Repeat Tap")
+	assert frappe.db.get_value("Sales Order", theirs, "sales_person") == current_sales_person(other_user)
+
+	# After 24 hours the same link takes it again.
+	_a_day_ago(first)
+	later = _submit(cleanup, user, mobile=mobile, patient_name="Repeat Tap")
+	assert later != first
+
+
+def test_the_per_ip_rate_limit_still_turns_away_a_flood(cleanup):
+	from nhk.api import order_form
+
+	token = _token(_sales_users(1)[0])[1]
+	ip = "203.0.113.%d" % (uuid.uuid4().int % 250)
+	cmd = "nhk.api.order_form.submit"
+	key = frappe.cache.make_key("rl:%s:%s" % (cmd, ip))
+	saved = {k: getattr(frappe.local, k, None) for k in ("request", "request_ip", "form_dict")}
+
+	def post_from_that_ip():
+		# As the web server sees a guest's POST: the limiter counts by the request's IP
+		# and the method called. (`set_user` empties form_dict, so set it after.)
+		frappe.local.request = frappe._dict(method="POST")
+		frappe.local.request_ip = ip
+		frappe.local.form_dict = frappe._dict(cmd=cmd)
+		return order_form.submit(token, _answers())
+
+	frappe.cache.setex(key, 60 * 60, order_form.SUBMITS_PER_HOUR)  # this hour's submissions so far
+	try:
+		result = _as("Guest", post_from_that_ip)
+	except frappe.ValidationError as exc:
+		assert "rate limit" in str(exc), exc
+	else:
+		cleanup.add("Customer", frappe.db.get_value("Sales Order", result["name"], "customer"))
+		cleanup.add("Sales Order", result["name"])
+		raise AssertionError("submission %d in an hour from one IP went through" % (order_form.SUBMITS_PER_HOUR + 1))
+	finally:
+		frappe.cache.delete(key)
+		for k, v in saved.items():
+			setattr(frappe.local, k, v)
 
 
 def test_the_form_refuses_what_the_google_forms_refused(cleanup):

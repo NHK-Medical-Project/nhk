@@ -348,8 +348,11 @@ fixtures = [
 	# NHK Sales Person role -- no desk access, no permissions (nhk.api.sales_person).
 	{"dt": "Role Profile", "filters": [["name", "in", ["NHK Sales"]]]},
 	# V3: the Sales Person's notes for Operations on a Sales Order, written from
-	# the app (nhk.api.sales_person.set_pcc_remarks) or in the desk.
-	{"dt": "Custom Field", "filters": [["name", "in", ["Sales Order-custom_pcc_remarks"]]]},
+	# the app (nhk.api.sales_person.set_pcc_remarks) or in the desk; and the mark
+	# the order form sets when the mobile is another Customer's (nhk.api.order_form).
+	{"dt": "Custom Field", "filters": [["name", "in", [
+		"Sales Order-custom_pcc_remarks", "Sales Order-custom_possible_duplicate",
+	]]]},
 	# V3: Operations' Draft Orders workspace and the Custom HTML Block it shows,
 	# which lived only in the database until now. As fixtures, every migrate puts
 	# them back as shipped here, so a desk edit to the block is lost on the next

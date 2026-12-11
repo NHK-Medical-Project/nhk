@@ -182,6 +182,22 @@ def test_operations_read_every_draft_with_its_pcc_remarks(cleanup):
 	assert len(rows) == frappe.db.count("Sales Order", {"docstatus": 0})
 
 
+def test_operations_read_which_drafts_are_possible_duplicates(cleanup):
+	from nhk.api.order_form import POSSIBLE_DUPLICATE
+	from test_order_form import _a_day_ago, _mobile
+
+	user = _sales_users(1)[0]
+	mobile = _mobile()
+	first = _submit(cleanup, user, mobile=mobile, patient_name="Draft Orders Patient")
+	_a_day_ago(first)
+	second = _submit(cleanup, user, mobile=mobile, patient_name="Another Patient")  # same phone, new name
+
+	rows = {r["name"]: r for r in _as(office_only(), _page_rows)}
+
+	marks = (rows[first][POSSIBLE_DUPLICATE], rows[second][POSSIBLE_DUPLICATE])
+	assert marks == (0, 1), (rows[first], rows[second])
+
+
 def test_a_sales_person_still_cannot_read_drafts_through_the_page(cleanup):
 	user, _sales_person = _sales_login(cleanup)
 
