@@ -13,8 +13,9 @@ everyone in Operations; whoever is free takes it.
   assigning the Pickup on the Sales Order as usual, then completed here by hand.
 
 The desk buttons (`public/js/task.js`, the Tasks section on the Sales Order in
-`public/js/sales_order.js`) and later the Office tab (ticket 13) call these same
-functions, so the rules live only here. Every function refuses anyone outside
+`public/js/sales_order.js`) and the Office tab (`nhk.api.ops.requests`,
+`take_request` and `complete_request`, ticket 13) call these same functions, so
+the rules live only here. Every function refuses anyone outside
 Operations (`OPERATIONS_ROLES`) before reading its arguments.
 
 Who holds a Task is read from its open ToDos, not from a field of its own, so an
@@ -40,6 +41,10 @@ from nhk.api.sales_person import (
 #: Task statuses that are still to be done. ERPNext's Overdue job no longer sets
 #: Overdue on a Request (`nhk.overrides.task`), but one may already have it.
 OPEN_STATUSES = ("Open", "Overdue", "Working", "Pending Review")
+
+#: The Request type marked urgent wherever the queue is shown (spec stories 62 and 69): one of the five seeded
+#: types (`nhk.patches.v3_0.seed_request_types`). A type renamed in the desk is no longer marked.
+URGENT_CALL = "Urgent call"
 
 
 class AlreadyTaken(frappe.ValidationError):
@@ -73,7 +78,7 @@ def _actions(row, held_by, user):
 
 
 def _rows(filters, order_by):
-	"""`task_rows` with who holds each Task and what the caller may do with it."""
+	"""`task_rows` with who holds each Task, whether it is an urgent call, and what the caller may do with it."""
 	rows = task_rows({**filters, PRIVATE: ["!=", 1]}, order_by=order_by)
 	holders = _holders([r["name"] for r in rows])
 	user = frappe.session.user
@@ -81,6 +86,7 @@ def _rows(filters, order_by):
 		held_by = holders.get(row["name"], [])
 		row["taken_by"] = held_by[0] if held_by else None
 		row["taken_by_name"] = get_fullname(held_by[0]) if held_by else None
+		row["urgent"] = row["request_type"] == URGENT_CALL
 		row["actions"] = _actions(row, held_by, user)
 	return rows
 
