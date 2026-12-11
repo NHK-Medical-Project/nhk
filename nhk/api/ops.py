@@ -1018,7 +1018,9 @@ def _arrived(visit_names):
 @frappe.whitelist()
 def requests():
 	"""Every open Request, oldest first, as the desk's queue lists it: who raised it, who took it, `urgent`
-	for an Urgent call, and the caller's `actions` (`take`, `complete`)."""
+	for an Urgent call, `sales_order_submitted` (only a submitted order opens in `sales_order`) and
+	`sales_order_state` (Draft, Submitted or Cancelled), and the caller's
+	`actions` (`take`, `complete`)."""
 	require_office()
 	return request_queue.queue()
 

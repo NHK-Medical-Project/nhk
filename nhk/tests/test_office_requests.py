@@ -92,6 +92,38 @@ def test_take_and_complete_accept_only_post(cleanup):
 	assert "GET" in frappe.allowed_http_methods_for_whitelisted_func[ops.requests]
 
 
+def test_each_row_says_whether_its_order_is_submitted(cleanup):
+	"""The phone opens an order only through `ops.sales_order`, which serves submitted orders alone. A Request is
+	often raised on a fresh draft from the order form, so the row says which it is."""
+	from test_sales_person import _submitted
+
+	user = _sales_users(1)[0]
+	admin = _operations(cleanup)
+	draft, submitted, cancelled = _submit(cleanup, user), _submit(cleanup, user), _submit(cleanup, user)
+	_submitted(cleanup, submitted)
+	on_draft = _raise(cleanup, user, "Call for order", sales_order=draft)["name"]
+	on_submitted = _raise(cleanup, user, "Call for order", sales_order=submitted)["name"]
+	on_cancelled = _raise(cleanup, user, "Call for order", sales_order=cancelled)["name"]
+	no_order = _raise(cleanup, user, "Doctor visit")["name"]
+	# Cancelled after the Request was raised, as the desk would leave it; the clean-up puts both fields back.
+	for field in ("docstatus", "status"):
+		cleanup.restore("Sales Order", cancelled, field)
+	frappe.db.set_value("Sales Order", cancelled, {"docstatus": 2, "status": "Cancelled"}, update_modified=False)
+
+	rows = _office_queue(admin)
+	assert rows[on_draft]["sales_order_submitted"] is False, rows[on_draft]
+	assert rows[on_submitted]["sales_order_submitted"] is True, rows[on_submitted]
+	assert rows[on_submitted]["sales_order_state"] == "Submitted", rows[on_submitted]
+	assert rows[on_cancelled]["sales_order_submitted"] is False, rows[on_cancelled]
+	assert rows[no_order]["sales_order_submitted"] is False, rows[no_order]
+	# What the phone labels an order it cannot open (not the order's status: a form draft says Pending).
+	assert rows[on_draft]["sales_order_state"] == "Draft", rows[on_draft]
+	assert rows[on_cancelled]["sales_order_state"] == "Cancelled", rows[on_cancelled]
+	assert rows[no_order]["sales_order_state"] is None, rows[no_order]
+	# Take answers with the same row.
+	assert _office_take(admin, on_draft)["sales_order_submitted"] is False
+
+
 # --------------------------------------------------------------------------
 # take and complete, as on the desk
 # --------------------------------------------------------------------------
