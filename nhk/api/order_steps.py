@@ -198,3 +198,35 @@ def refuse_renewing_a_device_not_out(doc, method=None):
 			_("{0} is not Rented Out to this customer").format(row.item_code),
 			DeviceNotOut,
 		)
+
+
+#: Statuses a rental order has before its device reaches the patient. A renewal
+#: never goes through them: the device is already with the patient.
+BEFORE_DELIVERY = ("Draft", "Pending", "Approved", "Rental Device Assigned", "Ready for Delivery", "DISPATCHED")
+
+
+def start_renewal_active(doc, method=None):
+	"""`before_submit` on Sales Order, after `refuse_renewing_a_device_not_out`.
+
+	Only Renew (`create_renewal_order`) sets a renewal's status to Active. A
+	renewal made by Duplicate or by hand keeps the field's default, Pending, and
+	nothing on submit changes it, so the order is submitted with only the
+	new-order buttons (Approved reserves a device the patient already has).
+	SAL-ORD-2026-15043 was submitted that way on 2026-12-08, one of about 35
+	since 2024-12 (`.scratch/renewal-submits-active`). The status is set before
+	the write that submits the order, so it is saved with it.
+
+	`is_renewed` is set as Renew sets it: the fork's `on_submit` moves the
+	devices' `custom_sales_order_id` to the renewal only when it is 1
+	(`update_read_only_as_one`), so a renewal typed in by hand without it would
+	leave its devices on the previous order.
+	"""
+	if not doc.get("previous_order_id") or doc.get("order_type") != "Rental":
+		return
+
+	doc.is_renewed = 1
+	if not doc.status or doc.status in BEFORE_DELIVERY:
+		doc.status = "Active"
+	for row in doc.items:
+		if not row.get("child_status") or row.child_status in BEFORE_DELIVERY:
+			row.child_status = "Active"

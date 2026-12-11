@@ -20,6 +20,7 @@ from nhk.api.order_steps import (
 	OrderMovedOn,
 	refuse_out_of_order_step,
 	refuse_taking_a_device_from_an_open_order,
+	start_renewal_active,
 )
 
 ORDER_FIELDS = ("status", "dispatch_date", "custom_technician_id_before_delivered")
@@ -376,6 +377,73 @@ def test_an_undo_goes_through_when_the_device_is_out_nowhere_else(cleanup):
 
 	assert frappe.db.get_value("Sales Order Item", row, "child_status") == "Ready for Pickup"
 	assert frappe.db.get_value("Sales Order", so, "status") == "Ready for Pickup"
+
+
+# ---------------------------------------------------------------------------
+# a renewal is Active when it is submitted (.scratch/renewal-submits-active)
+# ---------------------------------------------------------------------------
+
+def _draft(status="Pending", rows=("Pending",), previous="SAL-ORD-TEST", order_type="Rental"):
+	"""A draft as Duplicate or a hand-made order leaves it: the field defaults."""
+	doc = frappe.new_doc("Sales Order")
+	doc.update({"order_type": order_type, "previous_order_id": previous, "status": status})
+	for child_status in rows:
+		doc.append("items", {"item_code": "TEST", "child_status": child_status})
+	return doc
+
+
+def _statuses(doc):
+	return doc.status, [row.child_status for row in doc.items]
+
+
+def test_a_pending_renewal_is_submitted_active(cleanup):
+	"""SAL-ORD-2026-15043, submitted Pending on 2026-12-08."""
+	doc = _draft(rows=("Pending", "", None))
+	start_renewal_active(doc)
+	assert _statuses(doc) == ("Active", ["Active", "Active", "Active"]), _statuses(doc)
+
+
+def test_a_renewal_in_any_status_before_delivery_is_submitted_active(cleanup):
+	for status in ("Draft", "Pending", "Approved", "Rental Device Assigned", "Ready for Delivery", "DISPATCHED", ""):
+		doc = _draft(status=status, rows=(status,))
+		start_renewal_active(doc)
+		assert _statuses(doc) == ("Active", ["Active"]), (status, _statuses(doc))
+
+
+def test_a_hand_made_renewal_is_marked_renewed(cleanup):
+	"""Without `is_renewed` the fork's on_submit leaves the devices on the previous order."""
+	doc = _draft()
+	doc.is_renewed = 0
+	start_renewal_active(doc)
+	assert doc.is_renewed == 1, doc.is_renewed
+
+
+def test_a_renewal_made_by_renew_is_unchanged(cleanup):
+	"""`create_renewal_order` already sets Active; a row past delivery is not reset."""
+	doc = _draft(status="Active", rows=("Active", "Picked Up"))
+	start_renewal_active(doc)
+	assert _statuses(doc) == ("Active", ["Active", "Picked Up"]), _statuses(doc)
+
+
+def test_a_new_rental_order_stays_pending(cleanup):
+	doc = _draft(previous=None)
+	start_renewal_active(doc)
+	assert _statuses(doc) == ("Pending", ["Pending"]), _statuses(doc)
+	assert not doc.is_renewed, doc.is_renewed
+
+
+def test_an_order_that_is_not_a_rental_is_left_alone(cleanup):
+	doc = _draft(order_type="Sales")
+	start_renewal_active(doc)
+	assert _statuses(doc) == ("Pending", ["Pending"]), _statuses(doc)
+
+
+def test_the_device_check_runs_before_the_renewal_is_made_active(cleanup):
+	"""A refused renewal stops at the device check, before its status is touched."""
+	hooks = frappe.get_hooks("doc_events")["Sales Order"]["before_submit"]
+	check = "nhk.api.order_steps.refuse_renewing_a_device_not_out"
+	start = "nhk.api.order_steps.start_renewal_active"
+	assert start in hooks and hooks.index(check) < hooks.index(start), hooks
 
 if __name__ == "__main__":
 	import harness
