@@ -32,8 +32,14 @@ app_include_js = "/assets/nhk/js/nhk_desk.js?v=3"
 # include js in doctype views
 # Sales Order: the order's Technician Visit Entries, shown on the order. Loaded
 # after ERPNext's own sales_order.js. See .scratch/sales-order-controls-visits.
-doctype_js = {"Sales Order": "public/js/sales_order.js", "Sales Person": "public/js/sales_person.js"}
-# doctype_list_js = {"doctype" : "public/js/doctype_list.js"}
+# Task: Take, Complete and Assign to Sales Person on a Request or Task (nhk.api.request_queue).
+doctype_js = {
+	"Sales Order": "public/js/sales_order.js",
+	"Sales Person": "public/js/sales_person.js",
+	"Task": "public/js/task.js",
+}
+# Task list: the "Open Requests" button that filters it to the Operations queue.
+doctype_list_js = {"Task": "public/js/task_list.js"}
 # doctype_tree_js = {"doctype" : "public/js/doctype_tree.js"}
 # doctype_calendar_js = {"doctype" : "public/js/doctype_calendar.js"}
 
@@ -73,8 +79,12 @@ doctype_js = {"Sales Order": "public/js/sales_order.js", "Sales Person": "public
 
 # before_install = "nhk.install.before_install"
 # A fresh install marks every patch done without running it, so the seed of the
-# five Request types runs here too (V3 ticket 09; safe to run twice).
-after_install = "nhk.patches.v3_0.seed_request_types.execute"
+# five Request types (V3 ticket 09) and Operations' rights on Task (ticket 10) run
+# here too. Both are safe to run twice.
+after_install = [
+	"nhk.patches.v3_0.seed_request_types.execute",
+	"nhk.patches.v3_0.task_permissions_for_operations.execute",
+]
 
 # Uninstallation
 # ------------
@@ -108,13 +118,15 @@ after_install = "nhk.patches.v3_0.seed_request_types.execute"
 # -----------
 # Permissions evaluated in scripted ways
 
-# permission_query_conditions = {
-# 	"Event": "frappe.desk.doctype.event.event.get_permission_query_conditions",
-# }
-#
-# has_permission = {
-# 	"Event": "frappe.desk.doctype.event.event.has_permission",
-# }
+# A Sales Person's private Reminder (a Task, V3 ticket 11) stays theirs in the desk, now
+# that Operations may read every Task (`nhk.api.request_queue`). No other app sets
+# these for Task.
+permission_query_conditions = {
+	"Task": "nhk.api.request_queue.task_query_conditions",
+}
+has_permission = {
+	"Task": "nhk.api.request_queue.task_has_permission",
+}
 
 # DocType Class
 # ---------------
@@ -124,6 +136,9 @@ after_install = "nhk.patches.v3_0.seed_request_types.execute"
 # previous order's (`nhk.api.renewal_cancel`). No other app overrides Sales Order.
 override_doctype_class = {
 	"Sales Order": "nhk.overrides.sales_order.NHKSalesOrder",
+	# ERPNext's daily Overdue job leaves Requests alone (`nhk.overrides.task`). No
+	# other app overrides Task.
+	"Task": "nhk.overrides.task.NHKTask",
 }
 
 # Document Events

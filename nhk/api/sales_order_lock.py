@@ -91,10 +91,14 @@ EXEMPT = {
 }
 
 
+def is_operations(user: str | None = None) -> bool:
+	"""Whether `user` (the caller by default) holds one of the Operations roles."""
+	return not set(frappe.get_roles(user or frappe.session.user)).isdisjoint(OPERATIONS_ROLES)
+
+
 def assert_operations(user: str | None = None) -> None:
 	"""Refuse anyone who holds none of the Operations roles."""
-	user = user or frappe.session.user
-	if set(frappe.get_roles(user)).isdisjoint(OPERATIONS_ROLES):
+	if not is_operations(user):
 		frappe.throw(_("Only Operations can do this."), frappe.PermissionError)
 
 

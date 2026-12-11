@@ -498,8 +498,12 @@ def raise_request(request_type, subject, notes=None, sales_order=None, expected_
 
 @frappe.whitelist()
 def tasks():
-	"""The caller's Tasks tab: the Requests they raised, newest first, with the status the app shows."""
-	return {"requests": _requests({RAISED_BY: current_sales_person()})}
+	"""The caller's Tasks tab, each list newest first with the status the app shows: the Requests they
+	raised, and the Tasks Operations assigned to them (`assigned`, with who assigned each)."""
+	return {
+		"requests": _requests({RAISED_BY: current_sales_person()}),
+		"assigned": _assigned(frappe.session.user),
+	}
 
 
 def _preferred_date(value):
@@ -532,12 +536,47 @@ def _notes_text(description):
 
 def _requests(filters):
 	"""Requests (Tasks with a Request Type) matching `filters`, newest first, as the app lists them."""
+	return task_rows({**filters, REQUEST_TYPE_FIELD: ["is", "set"]})
+
+
+def _assigned(user):
+	"""The Tasks someone assigned to `user` that are still theirs to do, newest assignment first.
+
+	An assignment is an open ToDo on the Task, whether Operations made it with
+	`nhk.api.request_queue.assign_to_sales_person` or the desk's own Assign To.
+	Completing the Task, or taking the assignment off, closes it. A private
+	Reminder is never listed here.
+	"""
+	todos = frappe.get_all(
+		"ToDo",
+		filters={"allocated_to": user, "reference_type": TASK, "status": "Open"},
+		fields=["reference_name", "assigned_by"],
+		order_by="creation desc",
+		limit=MAX_LIMIT,
+		ignore_permissions=True,
+	)
+	assigner_of = {}
+	for t in todos:
+		assigner_of.setdefault(t.reference_name, t.assigned_by)
+	if not assigner_of:
+		return []
+	rows = {r["name"]: r for r in task_rows({"name": ["in", list(assigner_of)], PRIVATE: ["!=", 1]})}
+	for name, row in rows.items():
+		row["assigned_by"] = frappe.utils.get_fullname(assigner_of[name]) if assigner_of[name] else None
+	return [rows[name] for name in assigner_of if name in rows]
+
+
+def task_rows(filters, order_by="creation desc, name desc"):
+	"""Tasks matching `filters`, as the app and the Operations queue (`nhk.api.request_queue`) list them.
+
+	`status` is what the app shows (`STATUS_SHOWN`); `task_status` is the Task's own.
+	"""
 	rows = frappe.get_all(
 		TASK,
-		filters={**filters, REQUEST_TYPE_FIELD: ["is", "set"]},
+		filters=filters,
 		fields=["name", "subject", "description", "status", "exp_end_date", "creation", "modified",
-			REQUEST_TYPE_FIELD, SALES_ORDER_FIELD],
-		order_by="creation desc, name desc",
+			REQUEST_TYPE_FIELD, SALES_ORDER_FIELD, RAISED_BY],
+		order_by=order_by,
 		limit=MAX_LIMIT,
 		ignore_permissions=True,
 	)
@@ -554,6 +593,8 @@ def _requests(filters):
 			"customer_name": patients.get(r[SALES_ORDER_FIELD]),
 			"expected_date": r.exp_end_date,
 			"status": STATUS_SHOWN.get(r.status, r.status),
+			"task_status": r.status,
+			"raised_by": r[RAISED_BY],
 			"creation": r.creation,
 			"modified": r.modified,
 		}
