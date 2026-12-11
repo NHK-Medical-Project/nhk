@@ -34,6 +34,9 @@ a random token in `custom_order_form_token`; the office copies the link,
 token when a link leaks. No login. A Sales Person reads their own two links in
 the app (`nhk.api.sales_person.form_links`) and cannot replace them.
 
+A new order alerts its Sales Person's phone once it is committed
+(`nhk.api.notify.order_from_form`, V3 ticket 15).
+
 Logged in, a sales person follows their orders through the Sales Person API
 (`nhk.api.sales_person`), which took over `my_orders`, `order` and `comment`
 from this module in V3.
@@ -46,6 +49,8 @@ from frappe import _
 from frappe.email.email_body import get_email, get_message_id
 from frappe.rate_limiter import rate_limit
 from frappe.utils import add_to_date, cstr, get_url, getdate, now_datetime, today
+
+from nhk.api import notify
 
 ORDER = "Sales Order"
 TOKEN_FIELD = "custom_order_form_token"
@@ -239,6 +244,8 @@ def submit(token, form):
 	order.insert()
 	order.add_comment("Comment", _("Raised from the order form of {0}.").format(sales_person))
 	_queue_copy(order.name)
+	# The Sales Person's phone, after commit (V3 ticket 15).
+	notify.order_from_form(order.name, sales_person)
 	return {"name": order.name}
 
 

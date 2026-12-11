@@ -1018,8 +1018,8 @@ def _arrived(visit_names):
 @frappe.whitelist()
 def requests():
 	"""Every open Request, oldest first, as the desk's queue lists it: who raised it, who took it, `urgent`
-	for an Urgent call, `sales_order_submitted` (only a submitted order opens in `sales_order`) and
-	`sales_order_state` (Draft, Submitted or Cancelled), and the caller's
+	for a Request of an Urgent type (`request_queue.urgent_types`), `sales_order_submitted` (only a submitted
+	order opens in `sales_order`) and `sales_order_state` (Draft, Submitted or Cancelled), and the caller's
 	`actions` (`take`, `complete`)."""
 	require_office()
 	return request_queue.queue()
@@ -1051,7 +1051,7 @@ def complete_request(name):
 def home_cards():
 	"""The four cards on the Office home, each the length of the list it opens.
 
-	* `requests` -- `open` and `urgent` (Urgent calls) in the queue `requests` lists.
+	* `requests` -- `open` and `urgent` (Requests of an Urgent type) in the queue `requests` lists.
 	* `pickups_to_assign` -- the Pickups "To Assign" tab: rentals Ready for Pickup with no pickup out, or
 	  whose technician rejected it (`pickups`).
 	* `drafts` -- the draft Sales Orders `draft_orders` lists.

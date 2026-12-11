@@ -8,7 +8,8 @@ everyone in Operations; whoever is free takes it.
   desk's Assigned To). The first taker owns it: anyone else is refused while that
   assignment is open.
 * **Complete** marks it Completed, which closes the assignment; the Sales Person
-  sees Complete in their Tasks tab. Only its taker may complete a taken Request;
+  sees Complete in their Tasks tab, and their phone is alerted (`nhk.overrides.task`,
+  V3 ticket 15). Only its taker may complete a taken Request;
   an untaken one can be completed at once. A Pickup Request is answered by
   assigning the Pickup on the Sales Order as usual, then completed here by hand.
 
@@ -27,14 +28,16 @@ from frappe import _
 from frappe.desk.form import assign_to
 from frappe.utils import cstr, get_fullname, today
 
+from nhk.api import notify
 from nhk.api.sales_order_lock import assert_operations, is_operations
 from nhk.api.sales_person import (
 	CLOSED_STATUSES,
 	PRIVATE,
+	REQUEST_TYPE,
 	REQUEST_TYPE_FIELD,
 	SALES_ORDER_FIELD,
 	TASK,
-	sales_person_of,
+	login_of,
 	task_rows,
 )
 
@@ -42,9 +45,12 @@ from nhk.api.sales_person import (
 #: Overdue on a Request (`nhk.overrides.task`), but one may already have it.
 OPEN_STATUSES = ("Open", "Overdue", "Working", "Pending Review")
 
-#: The Request type marked urgent wherever the queue is shown (spec stories 62 and 69): one of the five seeded
-#: types (`nhk.patches.v3_0.seed_request_types`). A type renamed in the desk is no longer marked.
-URGENT_CALL = "Urgent call"
+
+def urgent_types():
+	"""The Request Types with the Urgent check (owner, ticket 13): urgent wherever the queue is shown and counted
+	(spec stories 62 and 69), and alerted to every NHK Admin when raised (`nhk.api.notify`). Urgent call is
+	ticked once by `nhk.patches.v3_0.mark_urgent_call_urgent`; afterwards the desk decides."""
+	return set(frappe.get_all(REQUEST_TYPE, filters={"urgent": 1}, pluck="name"))
 
 
 class AlreadyTaken(frappe.ValidationError):
@@ -84,6 +90,7 @@ def _rows(filters, order_by):
 	holders = _holders([r["name"] for r in rows])
 	orders = _order_states({r["sales_order"] for r in rows if r["sales_order"]})
 	user = frappe.session.user
+	urgent = urgent_types()
 	for row in rows:
 		# The Office tab opens an order only through `nhk.api.ops.sales_order`, which serves submitted orders
 		# alone; a Request is often raised on a fresh draft from the order form. Any other order is shown as
@@ -94,7 +101,7 @@ def _rows(filters, order_by):
 		held_by = holders.get(row["name"], [])
 		row["taken_by"] = held_by[0] if held_by else None
 		row["taken_by_name"] = get_fullname(held_by[0]) if held_by else None
-		row["urgent"] = row["request_type"] == URGENT_CALL
+		row["urgent"] = row["request_type"] in urgent
 		row["actions"] = _actions(row, held_by, user)
 	return rows
 
@@ -241,7 +248,8 @@ def assign_to_sales_person(name, sales_person):
 	The desk's own Assign To offers only desk logins, and a Sales Person's login
 	is a Website User, so the desk calls this with the Sales Person instead. It
 	is an ordinary assignment (an open ToDo), so the desk shows and removes it as
-	any other. Assigning the same person again changes nothing.
+	any other. A new assignment alerts the Sales Person's phone after commit
+	(`nhk.api.notify.task_assigned`). Assigning the same person again changes nothing.
 
 	A Request is refused: whoever holds a Request has taken it, so handing one to a
 	Sales Person would lock Operations out of it. Make a Task for them instead.
@@ -251,25 +259,15 @@ def assign_to_sales_person(name, sales_person):
 	if task[REQUEST_TYPE_FIELD]:
 		frappe.throw(_("{0} is a Request for Operations. Make a new Task for the Sales Person instead.")
 			.format(task.name))
-	user = _login_of(sales_person)
-	_assign(task, user, _holders([task.name]).get(task.name, []))
-	return {"name": task.name, "assigned_to": user}
-
-
-def _login_of(sales_person):
-	"""The login of an enabled Sales Person, through their Employee, as `current_sales_person` resolves
-	it back."""
-	row = frappe.db.sql(
-		"""
-		select e.user_id from `tabSales Person` sp join `tabEmployee` e on e.name = sp.employee
-		where sp.name = %s and sp.enabled = 1 and sp.is_group = 0
-		""",
-		cstr(sales_person),
-	)
-	user = row[0][0] if row else None
-	if not user or sales_person_of(user) != sales_person or not frappe.db.get_value("User", user, "enabled"):
+	user = login_of(sales_person)
+	if not user:
 		frappe.throw(_("{0} has no app login to assign a Task to.").format(sales_person))
-	return user
+	held_by = _holders([task.name]).get(task.name, [])
+	_assign(task, user, held_by)
+	if user not in held_by:
+		# A new assignment: their phone is told after commit (V3 ticket 15).
+		notify.task_assigned(task.name, user)
+	return {"name": task.name, "assigned_to": user}
 
 
 # ---------------------------------------------------------------------------

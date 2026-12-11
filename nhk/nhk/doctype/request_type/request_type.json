@@ -9,7 +9,8 @@
  "field_order": [
   "request_type",
   "needs_sales_order",
-  "needs_date"
+  "needs_date",
+  "urgent"
  ],
  "fields": [
   {
@@ -35,11 +36,19 @@
    "fieldtype": "Check",
    "in_list_view": 1,
    "label": "Needs Preferred Date"
+  },
+  {
+   "default": "0",
+   "description": "A Request of this type is marked urgent in the Operations queue and on the Office home, and every NHK Admin with the app is alerted when one is raised.",
+   "fieldname": "urgent",
+   "fieldtype": "Check",
+   "in_list_view": 1,
+   "label": "Urgent"
   }
  ],
  "index_web_pages_for_search": 0,
  "links": [],
- "modified": "2026-12-11 10:00:00.000000",
+ "modified": "2026-12-11 18:00:00.000000",
  "modified_by": "Administrator",
  "module": "nhk",
  "name": "Request Type",

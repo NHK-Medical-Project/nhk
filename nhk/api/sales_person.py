@@ -120,6 +120,27 @@ def current_sales_person(user: str | None = None) -> str:
 	return names[0]
 
 
+def login_of(sales_person: str | None) -> str | None:
+	"""The enabled login of a Sales Person, through their Employee, when it resolves back to exactly this
+	Sales Person (`sales_person_of`); else None. Never throws.
+
+	Who a Task is assigned to (`nhk.api.request_queue.assign_to_sales_person`) and whose phone a Sales Person's
+	alert goes to (`nhk.api.notify`)."""
+	if not sales_person:
+		return None
+	row = frappe.db.sql(
+		"""
+		select e.user_id from `tabSales Person` sp join `tabEmployee` e on e.name = sp.employee
+		where sp.name = %s and sp.enabled = 1 and sp.is_group = 0
+		""",
+		cstr(sales_person),
+	)
+	user = row[0][0] if row else None
+	if not user or sales_person_of(user) != sales_person or not frappe.db.get_value("User", user, "enabled"):
+		return None
+	return user
+
+
 def _own_order(name):
 	"""The Sales Order `name`, if it belongs to the caller; else a PermissionError."""
 	sales_person = current_sales_person()
