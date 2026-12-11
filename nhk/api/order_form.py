@@ -31,7 +31,8 @@ Referrer (mandatory on submit, skipped for the draft).
 **The token says whom it is from** (user, 2026-10-19). Each Sales Person stores
 a random token in `custom_order_form_token`; the office copies the link,
 `/order-form?token=<token>`, from the Sales Person form and can replace the
-token when a link leaks. No login.
+token when a link leaks. No login. A Sales Person reads their own two links in
+the app (`nhk.api.sales_person.form_links`) and cannot replace them.
 
 Logged in, a sales person follows their orders through the Sales Person API
 (`nhk.api.sales_person`), which took over `my_orders`, `order` and `comment`
@@ -155,6 +156,18 @@ def form_sales_person(token) -> str:
 
 def _link(token, form=None):
 	return get_url(f"/order-form?token={token}" + (f"&form={form}" if form else ""))
+
+
+def links_of(sales_person) -> dict:
+	"""`sales_person`'s Order Form and Sleep Study Form links, as the desk's buttons copy them.
+
+	Reads only: a Sales Person with no token yet has no links (None), and this
+	never makes or replaces one; only `new_form_link` (admin roles) does that.
+	"""
+	token = frappe.db.get_value("Sales Person", sales_person, TOKEN_FIELD)
+	if not token:
+		return {"order_form": None, "sleep_study_form": None}
+	return {"order_form": _link(token), "sleep_study_form": _link(token, SLEEP_STUDY_FORM)}
 
 
 @frappe.whitelist()

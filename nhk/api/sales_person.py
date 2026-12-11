@@ -22,6 +22,8 @@ import frappe
 from frappe import _
 from frappe.utils import cint, cstr, flt
 
+from nhk.api.order_form import links_of
+
 ORDER = "Sales Order"
 
 DEFAULT_LIMIT = 50
@@ -378,3 +380,19 @@ def _timeline(name):
 					"by": frappe.utils.get_fullname(v.owner), "field": field, "from": old, "to": new})
 	entries.sort(key=lambda e: e["at"])
 	return entries
+
+
+# ---------------------------------------------------------------------------
+# the Order Form and Sleep Study Form links
+# ---------------------------------------------------------------------------
+
+@frappe.whitelist()
+def form_links():
+	"""The caller's own Order Form and Sleep Study Form links, for Profile to copy and share.
+
+	Read-only, and it takes no Sales Person, so it can give only the caller's. A
+	new link kills the old one, which may already be with patients, so making
+	one stays an admin-only desk button (`nhk.api.order_form.new_form_link`).
+	Both links are None while the caller has no token yet.
+	"""
+	return links_of(current_sales_person())
