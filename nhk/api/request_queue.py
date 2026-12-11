@@ -28,6 +28,7 @@ from frappe.utils import cstr, get_fullname, today
 
 from nhk.api.sales_order_lock import assert_operations, is_operations
 from nhk.api.sales_person import (
+	CLOSED_STATUSES,
 	PRIVATE,
 	REQUEST_TYPE_FIELD,
 	SALES_ORDER_FIELD,
@@ -39,8 +40,6 @@ from nhk.api.sales_person import (
 #: Task statuses that are still to be done. ERPNext's Overdue job no longer sets
 #: Overdue on a Request (`nhk.overrides.task`), but one may already have it.
 OPEN_STATUSES = ("Open", "Overdue", "Working", "Pending Review")
-#: Task statuses past which a Request cannot be taken.
-CLOSED_STATUSES = ("Completed", "Cancelled")
 
 
 class AlreadyTaken(frappe.ValidationError):

@@ -136,7 +136,7 @@ has_permission = {
 # previous order's (`nhk.api.renewal_cancel`). No other app overrides Sales Order.
 override_doctype_class = {
 	"Sales Order": "nhk.overrides.sales_order.NHKSalesOrder",
-	# ERPNext's daily Overdue job leaves Requests alone (`nhk.overrides.task`). No
+	# ERPNext's daily Overdue job leaves Requests and Reminders alone (`nhk.overrides.task`). No
 	# other app overrides Task.
 	"Task": "nhk.overrides.task.NHKTask",
 }

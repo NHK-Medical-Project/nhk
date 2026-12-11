@@ -18,10 +18,11 @@ unchanged; the rest of the API arrives with the V3 tickets that need it.
 
 import html
 import re
+from typing import NamedTuple
 
 import frappe
 from frappe import _
-from frappe.utils import cint, cstr, escape_html, flt, formatdate, getdate
+from frappe.utils import cint, cstr, escape_html, flt, formatdate, getdate, today
 
 from nhk.api.order_form import links_of
 
@@ -255,7 +256,7 @@ def orders(stage=None, search=None, cursor=None, limit=DEFAULT_LIMIT, include_ca
 @frappe.whitelist()
 def order(name):
 	"""One of the caller's Sales Orders: what the form said, its items (no amounts), what is owed, the PCC
-	Remarks, its timeline and the Requests raised on it.
+	Remarks, its timeline, the Requests raised on it and the caller's own Reminders on it.
 
 	Read-only: nothing here lets the Sales Person change the order beyond
 	`comment` and `set_pcc_remarks`, so it carries no `actions`.
@@ -281,6 +282,7 @@ def order(name):
 		"payment": _payment(doc),
 		"timeline": _timeline(doc.name),
 		"requests": _requests({SALES_ORDER_FIELD: doc.name}),
+		"reminders": _reminders(frappe.session.user, {SALES_ORDER_FIELD: doc.name}),
 	}
 
 
@@ -433,6 +435,31 @@ STATUS_SHOWN = {
 	"Completed": "Complete",
 	"Cancelled": "Cancelled",
 }
+#: Task statuses past which nothing is left to do.
+CLOSED_STATUSES = ("Completed", "Cancelled")
+
+
+
+class Move(NamedTuple):
+	"""One `set_task_status` move: the status the app then shows, and the Task status written."""
+
+	shown: str
+	task_status: str
+
+
+#: What a Sales Person may ask `set_task_status` for on their Reminders and the Tasks assigned to them.
+MOVES = {
+	"open": Move("Open", "Open"),
+	"in_progress": Move("In Progress", "Working"),
+	"complete": Move("Complete", "Completed"),
+}
+#: The moves offered from each status shown: Open to In Progress or Complete, In Progress back to Open or
+#: on to Complete, Complete back to Open (a Reminder only, `_moves`).
+MOVES_FROM = {
+	"Open": ["in_progress", "complete"],
+	"In Progress": ["open", "complete"],
+	"Complete": ["open"],
+}
 
 
 @frappe.whitelist()
@@ -463,11 +490,7 @@ def raise_request(request_type, subject, notes=None, sales_order=None, expected_
 	if not kind:
 		frappe.throw(_("Choose a request type."))
 
-	subject = cstr(subject).strip()
-	if not subject:
-		frappe.throw(_("Write a subject for the request."))
-	if len(subject) > MAX_SUBJECT:
-		frappe.throw(_("A subject is at most {0} characters.").format(MAX_SUBJECT))
+	subject = _subject(subject, _("the request"))
 	notes = cstr(notes).strip()
 	if len(notes) > MAX_NOTES:
 		frappe.throw(_("Notes are at most {0} characters.").format(MAX_NOTES))
@@ -478,7 +501,7 @@ def raise_request(request_type, subject, notes=None, sales_order=None, expected_
 	elif kind.needs_sales_order:
 		frappe.throw(_("A {0} request needs the Sales Order it is about.").format(kind.name))
 
-	date = _preferred_date(expected_date)
+	date = _date_not_past(expected_date, _("preferred date"))
 	if kind.needs_date and not date:
 		frappe.throw(_("A {0} request needs the patient's preferred date.").format(kind.name))
 
@@ -496,18 +519,109 @@ def raise_request(request_type, subject, notes=None, sales_order=None, expected_
 	return _requests({"name": task.name})[0]
 
 
+@frappe.whitelist(methods=["POST"])
+def add_reminder(subject, due_date, sales_order=None):
+	"""Set the caller a private Reminder: a Task with no Request Type, marked private, Open, due on `due_date`.
+
+	It is the caller's alone: never in the Operations queue, on the Sales
+	Order's Tasks in the desk, or in anyone else's lists (`nhk.api.request_queue`
+	keeps it out of the desk). A Sales Order is optional and must be the
+	caller's own; a past due date is refused. Returns the Reminder as `tasks`
+	lists it.
+	"""
+	sales_person = current_sales_person()
+	subject = _subject(subject, _("the reminder"))
+	date = _date_not_past(due_date, _("due date"))
+	if not date:
+		frappe.throw(_("Choose the reminder's due date."))
+	sales_order = cstr(sales_order).strip() or None
+	if sales_order:
+		_own_order(sales_order)
+
+	task = frappe.get_doc({
+		"doctype": TASK,
+		"subject": subject,
+		"status": "Open",
+		"exp_end_date": date,
+		SALES_ORDER_FIELD: sales_order,
+		RAISED_BY: sales_person,
+		PRIVATE: 1,
+	})
+	# Inserted as the caller, so they are its owner: the desk's privacy rule reads the owner.
+	task.insert(ignore_permissions=True)
+	return _reminders(frappe.session.user, {"name": task.name})[0]
+
+
+@frappe.whitelist(methods=["POST"])
+def set_task_status(name, status):
+	"""Move one of the caller's Reminders, or a Task assigned to them, to `status`: `open`, `in_progress` or
+	`complete` (shown Open, In Progress, Complete).
+
+	Only a move the row's `actions` offers is made; the same status again
+	changes nothing. A Reminder can be opened again after Complete. Completing
+	an assigned Task closes the assignment (ERPNext's Task does it), and it
+	stays in the caller's list as Complete. A Request is Operations' to move,
+	and a Task assigned to someone else is not the caller's: both are refused
+	(PermissionError). Someone else's Reminder is refused as if it were not
+	there. Returns the row as `tasks` lists it.
+	"""
+	current_sales_person()
+	user = frappe.session.user
+	key = cstr(status).strip()
+	if key not in MOVES:
+		frappe.throw(_("Unknown status {0}.").format(key))
+	move = MOVES[key]
+	task = frappe.db.get_value(TASK, cstr(name), ["name", "owner", PRIVATE, REQUEST_TYPE_FIELD], as_dict=True,
+		for_update=True)
+	if not task or (task[PRIVATE] and task.owner != user):
+		frappe.throw(_("Task {0} not found.").format(name), frappe.DoesNotExistError)
+
+	row = None if task[REQUEST_TYPE_FIELD] else _my_row(task, user)
+	if not row:
+		frappe.throw(_("{0} is not yours to move.").format(task.name), frappe.PermissionError)
+	if row["status"] == move.shown:
+		return row
+	if key not in row["actions"]:
+		frappe.throw(_("{0} is {1} and cannot be moved to {2}.").format(
+			task.name, _(row["status"]), _(move.shown)))
+
+	completing = key == "complete"
+	doc = frappe.get_doc(TASK, task.name)
+	doc.status = move.task_status
+	doc.completed_by = user if completing else None
+	doc.completed_on = today() if completing else None
+	# The caller's right to move it was checked above; the desk's Task rights are not needed.
+	doc.save(ignore_permissions=True)
+	return _my_row(task, user)
+
+
 @frappe.whitelist()
 def tasks():
-	"""The caller's Tasks tab, each list newest first with the status the app shows: the Requests they
-	raised, and the Tasks Operations assigned to them (`assigned`, with who assigned each)."""
+	"""The caller's Tasks tab, each row with the status the app shows and the `actions` it may take on it:
+
+	* `requests`: the Requests they raised, newest first (no actions: Operations moves them);
+	* `reminders`: their private Reminders, the ones still to do first by due date, then the rest;
+	* `assigned`: the Tasks someone assigned to them, newest assignment first, with who assigned each.
+	"""
 	return {
 		"requests": _requests({RAISED_BY: current_sales_person()}),
+		"reminders": _reminders(frappe.session.user),
 		"assigned": _assigned(frappe.session.user),
 	}
 
 
-def _preferred_date(value):
-	"""The date the patient asked for, or None when none was given; a past or unreadable one is refused."""
+def _subject(value, of_what):
+	"""A Task subject: required, and at most what Task's `subject` holds."""
+	subject = cstr(value).strip()
+	if not subject:
+		frappe.throw(_("Write a subject for {0}.").format(of_what))
+	if len(subject) > MAX_SUBJECT:
+		frappe.throw(_("A subject is at most {0} characters.").format(MAX_SUBJECT))
+	return subject
+
+
+def _date_not_past(value, label):
+	"""The date in `value`, or None when none was given; a past or unreadable one is refused."""
 	value = cstr(value).strip()
 	if not value:
 		return None
@@ -518,7 +632,7 @@ def _preferred_date(value):
 	if not date:
 		frappe.throw(_("{0} is not a date.").format(value))
 	if date < getdate():
-		frappe.throw(_("The preferred date {0} is already past.").format(formatdate(date)))
+		frappe.throw(_("The {0} {1} is already past.").format(label, formatdate(date)))
 	return date
 
 
@@ -535,35 +649,81 @@ def _notes_text(description):
 
 
 def _requests(filters):
-	"""Requests (Tasks with a Request Type) matching `filters`, newest first, as the app lists them."""
-	return task_rows({**filters, REQUEST_TYPE_FIELD: ["is", "set"]})
+	"""Requests (Tasks with a Request Type) matching `filters`, newest first, as the app lists them. Their
+	Sales Person cannot move them (Operations does), so `actions` is empty."""
+	rows = task_rows({**filters, REQUEST_TYPE_FIELD: ["is", "set"]})
+	for row in rows:
+		row["actions"] = []
+	return rows
 
 
-def _assigned(user):
-	"""The Tasks someone assigned to `user` that are still theirs to do, newest assignment first.
+def _moves(row, may_reopen):
+	"""The `set_task_status` keys a Sales Person may move this row to (`MOVES_FROM`); from Complete only
+	when `may_reopen`."""
+	if row["status"] == "Complete" and not may_reopen:
+		return []
+	return list(MOVES_FROM.get(row["status"], []))
 
-	An assignment is an open ToDo on the Task, whether Operations made it with
+
+def _reminders(user, filters=None):
+	"""`user`'s private Reminders matching `filters`: the ones still to do first, soonest due first, then
+	the Complete and Cancelled ones, last changed first. Each may be moved to any other status."""
+	rows = task_rows({**(filters or {}), PRIVATE: 1, "owner": user})
+	for row in rows:
+		row["actions"] = _moves(row, may_reopen=True)
+	to_do = [r for r in rows if r["task_status"] not in CLOSED_STATUSES]
+	done = [r for r in rows if r["task_status"] in CLOSED_STATUSES]
+	to_do.sort(key=lambda r: (r["expected_date"] is None, r["expected_date"] or 0, r["name"]))
+	done.sort(key=lambda r: r["modified"], reverse=True)
+	return to_do + done
+
+
+def _assigned(user, names=None):
+	"""The Tasks someone assigned to `user` (among `names`, when given), newest assignment first.
+
+	An assignment is a ToDo on the Task, whether Operations made it with
 	`nhk.api.request_queue.assign_to_sales_person` or the desk's own Assign To.
-	Completing the Task, or taking the assignment off, closes it. A private
-	Reminder is never listed here.
+	A Task is listed while its assignment is open, and stays, Complete, once
+	completed (ERPNext closes the assignment then); one whose assignment was
+	taken off, or closed without completing it, is no longer theirs. A Complete
+	one is not moved again: its assignment is closed. A private Reminder is never listed here.
 	"""
+	filters = {"allocated_to": user, "reference_type": TASK, "status": ["in", ("Open", "Closed")]}
+	if names is not None:
+		filters["reference_name"] = ["in", list(names)]
 	todos = frappe.get_all(
 		"ToDo",
-		filters={"allocated_to": user, "reference_type": TASK, "status": "Open"},
-		fields=["reference_name", "assigned_by"],
+		filters=filters,
+		fields=["reference_name", "assigned_by", "status"],
 		order_by="creation desc",
 		limit=MAX_LIMIT,
 		ignore_permissions=True,
 	)
-	assigner_of = {}
+	assignment_of = {}
 	for t in todos:
-		assigner_of.setdefault(t.reference_name, t.assigned_by)
-	if not assigner_of:
+		# An open assignment beats a closed one from earlier.
+		if t.reference_name not in assignment_of or t.status == "Open":
+			assignment_of[t.reference_name] = t
+	if not assignment_of:
 		return []
-	rows = {r["name"]: r for r in task_rows({"name": ["in", list(assigner_of)], PRIVATE: ["!=", 1]})}
-	for name, row in rows.items():
-		row["assigned_by"] = frappe.utils.get_fullname(assigner_of[name]) if assigner_of[name] else None
-	return [rows[name] for name in assigner_of if name in rows]
+	rows = {r["name"]: r for r in task_rows({"name": ["in", list(assignment_of)], PRIVATE: ["!=", 1]})}
+	listed = []
+	for name, todo in assignment_of.items():
+		row = rows.get(name)
+		if not row or (todo.status == "Closed" and row["task_status"] != "Completed"):
+			continue
+		row["assigned_by"] = frappe.utils.get_fullname(todo.assigned_by) if todo.assigned_by else None
+		# A Request is Operations' to move, even if one was ever handed to a Sales Person.
+		row["actions"] = [] if row["request_type"] else _moves(row, may_reopen=False)
+		listed.append(row)
+	return listed
+
+
+def _my_row(task, user):
+	"""The Task as `tasks` lists it for `user` when it is theirs to move (their Reminder, or assigned to
+	them), else None."""
+	rows = _reminders(user, {"name": task.name}) if task[PRIVATE] else _assigned(user, [task.name])
+	return rows[0] if rows else None
 
 
 def task_rows(filters, order_by="creation desc, name desc"):
