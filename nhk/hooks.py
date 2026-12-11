@@ -158,6 +158,10 @@ doc_events = {
 			# A renewal only moves the order link on its devices; each must
 			# already be Rented Out to this customer.
 			"nhk.api.order_steps.refuse_renewing_a_device_not_out",
+			# Only Renew starts a renewal Active; one made by Duplicate or by
+			# hand would be submitted Pending. After the check above, so a
+			# refused renewal is left as it was.
+			"nhk.api.order_steps.start_renewal_active",
 		],
 		# Ready for Delivery / DISPATCHED only from the status before them, so a
 		# stale form cannot roll back an order that has already moved on.
