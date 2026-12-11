@@ -4,9 +4,10 @@ API's `raise_request`, `request_types` and `tasks`.
 
 Run:  cd ~/bench-nhk/sites && ../env/bin/python ../apps/nhk/nhk/tests/test_requests.py
 
-Needs the fixtures synced (`bench migrate`): the Request Type doctype, its five
-types and the Task custom fields. Every Task, Sales Order and Request Type made
-here is deleted afterwards.
+Needs `bench migrate`: the Request Type doctype, its five types (seed patch) and
+the Task custom fields (fixtures). Every Task, Sales Order and Request Type made
+here is deleted afterwards; the seeded "Doctor visit" is edited, deleted and put
+back for a moment, so do not run this while someone raises a Doctor visit.
 """
 
 import sys
@@ -117,6 +118,90 @@ def test_an_admin_adds_a_request_type_in_the_desk_and_sales_persons_can_raise_it
 	assert name in [t["name"] for t in _as(user, sales_person.request_types)]
 	row = _raise(cleanup, user, name, "A new kind of request")
 	assert row["request_type"] == name, row
+
+
+#: The seed patch, as `patches.txt` names it.
+SEED_PATCH = "nhk.patches.v3_0.seed_request_types"
+
+
+def _migrate_steps():
+	"""What `bench migrate` does that could touch Request Types. No nhk fixture holds them (syncing every
+	fixture here would wait on other queued jobs, known issue 31); the seed patch runs, as a migrate runs it,
+	only when the Patch Log does not have it yet."""
+	import glob
+	import json
+
+	from frappe.modules.patch_handler import run_single
+
+	from nhk.api.sales_person import REQUEST_TYPE
+
+	fixtures = frappe.get_hooks("fixtures", app_name="nhk")
+	assert REQUEST_TYPE not in [f if isinstance(f, str) else f["dt"] for f in fixtures]
+	for path in glob.glob(frappe.get_app_path("nhk", "fixtures", "*.json")):
+		with open(path) as f:
+			assert not [d for d in json.load(f) if d.get("doctype") == REQUEST_TYPE], path
+	run_single(SEED_PATCH)
+
+
+def test_a_migrate_keeps_what_an_admin_changed_or_deleted_in_the_desk(cleanup):
+	"""Owner, 2026-12-11: the five types are seeded once; the desk owns them afterwards."""
+	from nhk.api.sales_person import REQUEST_TYPE, REQUEST_TYPE_FIELD, TASK
+
+	name = "Doctor visit"  # no seeded Request uses it, so it can be deleted for a moment
+	row = frappe.db.get_value(REQUEST_TYPE, name, ["needs_sales_order", "needs_date"], as_dict=True)
+	assert row == {"needs_sales_order": 0, "needs_date": 0}, row
+	try:
+		edited = frappe.get_doc(REQUEST_TYPE, name)
+		edited.needs_sales_order = 1
+		edited.save()
+		frappe.db.commit()
+		_migrate_steps()
+		kept = frappe.db.get_value(REQUEST_TYPE, name, "needs_sales_order")
+		assert kept == 1, "a migrate undid a desk edit"
+
+		in_use = frappe.db.get_value(TASK, {REQUEST_TYPE_FIELD: name}, "name")
+		assert not in_use, "%s uses %s, so the deletion cannot be tried here" % (in_use, name)
+		frappe.delete_doc(REQUEST_TYPE, name)
+		frappe.db.commit()
+		_migrate_steps()
+		assert not frappe.db.exists(REQUEST_TYPE, name), "a migrate put back a type deleted in the desk"
+	finally:
+		if frappe.db.exists(REQUEST_TYPE, name):
+			frappe.db.set_value(REQUEST_TYPE, name, {"needs_sales_order": 0, "needs_date": 0})
+		else:
+			frappe.get_doc({"doctype": REQUEST_TYPE, "request_type": name}).insert()
+		frappe.db.commit()
+
+
+def test_the_seed_patch_adds_only_missing_types_and_changes_none(cleanup):
+	import importlib
+
+	from nhk.api.sales_person import REQUEST_TYPE
+
+	# A migrate ran it on this site; a new site runs it on install, where every patch is marked done unrun.
+	assert frappe.db.exists("Patch Log", {"patch": SEED_PATCH}), "no migrate has run the seed patch"
+	assert SEED_PATCH + ".execute" in frappe.get_hooks("after_install", app_name="nhk")
+	seed = importlib.import_module(SEED_PATCH)
+	assert {t: (o, d) for t, o, d in seed.TYPES} == SEEDED, seed.TYPES
+
+	name = "Doctor visit"
+	try:
+		frappe.db.set_value(REQUEST_TYPE, name, "needs_date", 1)
+		seed.execute()
+		kept = frappe.db.get_value(REQUEST_TYPE, name, "needs_date")
+		assert kept == 1, "the patch changed an existing type"
+		for t in SEEDED:
+			assert frappe.db.exists(REQUEST_TYPE, t), t
+	finally:
+		frappe.db.set_value(REQUEST_TYPE, name, "needs_date", 0)
+		frappe.db.commit()
+
+	# On a site without the types, it adds each with its flags.
+	extra = "V3 Test Seed " + uuid.uuid4().hex[:6]
+	seed.execute((*seed.TYPES, (extra, 1, 1)))
+	cleanup.add(REQUEST_TYPE, extra)
+	added = frappe.db.get_value(REQUEST_TYPE, extra, ["needs_sales_order", "needs_date"], as_dict=True)
+	assert added == {"needs_sales_order": 1, "needs_date": 1}, added
 
 
 # --------------------------------------------------------------------------

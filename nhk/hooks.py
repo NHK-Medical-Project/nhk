@@ -72,7 +72,9 @@ doctype_js = {"Sales Order": "public/js/sales_order.js", "Sales Person": "public
 # ------------
 
 # before_install = "nhk.install.before_install"
-# after_install = "nhk.install.after_install"
+# A fresh install marks every patch done without running it, so the seed of the
+# five Request types runs here too (V3 ticket 09; safe to run twice).
+after_install = "nhk.patches.v3_0.seed_request_types.execute"
 
 # Uninstallation
 # ------------
@@ -357,13 +359,6 @@ fixtures = [
 		"Sales Order-custom_pcc_remarks", "Sales Order-custom_possible_duplicate",
 		"Task-custom_request_type", "Task-custom_sales_order", "Task-custom_raised_by_sales_person",
 		"Task-custom_private",
-	]]]},
-	# V3: the five Request types a Sales Person starts with. Types added in the
-	# desk are kept, but a migrate puts these five back as shipped here, so a desk
-	# edit to one of them is lost: change the file instead. Renaming is off, as a
-	# renamed seed type would come back beside the new name.
-	{"dt": "Request Type", "filters": [["name", "in", [
-		"Visit for order", "Call for order", "Urgent call", "Doctor visit", "Pickup",
 	]]]},
 	# V3: Operations' Draft Orders workspace and the Custom HTML Block it shows,
 	# which lived only in the database until now. As fixtures, every migrate puts

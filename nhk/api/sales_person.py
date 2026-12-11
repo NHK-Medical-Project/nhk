@@ -405,7 +405,8 @@ def form_links():
 # ---------------------------------------------------------------------------
 
 TASK = "Task"
-#: The desk-editable list of Request kinds (doctype in this app, five seeded by fixture).
+#: The desk-editable list of Request kinds (doctype in this app; five seeded once by
+#: `nhk.patches.v3_0.seed_request_types`, then owned by the desk).
 REQUEST_TYPE = "Request Type"
 
 #: The Task fields this app adds (fixtures `Task-custom_*`). A Task with a
