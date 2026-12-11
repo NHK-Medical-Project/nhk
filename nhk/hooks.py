@@ -335,6 +335,9 @@ fixtures = [
 		"filters": [["name", "in", ["NHK Technician", "NHK Admin", "NHK Super admin", "NHK Sales Person"]]],
 	},
 	{"dt": "Technician Category"},
+	# V3: a Sales Person login is the NHK Sales profile, which carries only the
+	# NHK Sales Person role -- no desk access, no permissions (nhk.api.sales_person).
+	{"dt": "Role Profile", "filters": [["name", "in", ["NHK Sales"]]]},
 ]
 
 
