@@ -25,7 +25,7 @@ from frappe import _
 from frappe.utils import cint, cstr, escape_html, flt, formatdate, getdate, today
 
 from nhk.api.order_form import links_of
-from nhk.api.revenue import parse_month, sales_person_rows
+from nhk.api.revenue import month_key, parse_month, sales_person_rows
 
 ORDER = "Sales Order"
 
@@ -403,7 +403,7 @@ def revenue(month=None):
 	year, number = parse_month(month)
 	# The report gives a chosen Sales Person exactly one row, zeros included.
 	(row,) = sales_person_rows(year, number, sales_person)
-	return {"month": f"{year}-{number:02d}",
+	return {"month": month_key(year, number),
 		**{k: v for k, v in row.items() if k not in ("sales_person", "label")}}
 
 

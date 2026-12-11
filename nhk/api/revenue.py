@@ -14,9 +14,12 @@ import re
 
 import frappe
 from frappe import _
-from frappe.utils import getdate
+from frappe.utils import flt, getdate
 
 from nhk.nhk.report.sales_person_doctor_monthly import sales_person_doctor_monthly as report
+
+#: The figures after the six kinds, in the report's column names. All but `total_count` are rupees.
+TOTALS = ("total_count", "total_amount", "paid", "unpaid")
 
 
 def parse_month(month=None):
@@ -28,6 +31,11 @@ def parse_month(month=None):
 		frappe.throw(_("Month must look like 2026-10."))
 	year, number = str(month).split("-")
 	return int(year), int(number)
+
+
+def month_key(year, month):
+	"""`YYYY-MM`, as `parse_month` reads it."""
+	return "%s-%02d" % (year, month)
 
 
 def sales_person_rows(year, month, sales_person=None):
@@ -55,8 +63,32 @@ def figures(row):
 		"sales_person": row["person"] or None,
 		"label": row["label"],
 		"kinds": kinds,
-		"total_count": row["total_count"],
-		"total_amount": row["total_amount"],
-		"paid": row["paid"],
-		"unpaid": row["unpaid"],
+		**{field: row[field] for field in TOTALS},
 	}
+
+
+def office_rows(year, month):
+	"""Every Sales Person's `figures` for the month and the month's total, for the Office tab (V3 ticket 14).
+
+	The rows are the report's Sales Person rows without its "All" row, highest total first, with "No Sales
+	Person" last. The total is the sum of those rows, made here rather than read from the report: the
+	report adds its "All" row only when it has more than one row (owner, ticket 12). The sum is rounded to
+	paise, so it equals the report's own "All" row whenever there is one.
+	"""
+	rows = [r for r in sales_person_rows(year, month) if r["sales_person"] != report.ALL]
+	rows.sort(key=lambda r: (r["sales_person"] is None, -r["total_amount"], r["label"].lower()))
+	return rows, month_total(rows)
+
+
+def month_total(rows):
+	"""The `figures` of several rows added up, kind by kind."""
+	total = {"kinds": []}
+	for kind in report.KINDS:
+		key = report.kind_key(kind)
+		of_kind = [k for r in rows for k in r["kinds"] if k["key"] == key]
+		total["kinds"].append({"kind": kind, "key": key, "count": sum(k["count"] for k in of_kind),
+							   "amount": flt(sum(k["amount"] for k in of_kind), 2)})
+	for field in TOTALS:
+		added = sum(r[field] for r in rows)
+		total[field] = added if field == "total_count" else flt(added, 2)
+	return total

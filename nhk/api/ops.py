@@ -1037,3 +1037,72 @@ def complete_request(name):
 	untaken one is completed at once. Returns the Request as `requests` lists it."""
 	require_office()
 	return request_queue.complete(name)
+
+
+# ---------------------------------------------------------------------------
+# The Office home's cards, its drafts, and every Sales Person's revenue (V3 ticket 14)
+# ---------------------------------------------------------------------------
+# Spec stories 61-63: four cards on top of the Office tab, each opening the list
+# behind it, and every Sales Person's month with the desk report's numbers.
+
+@frappe.whitelist()
+def home_cards():
+	"""The four cards on the Office home, each the length of the list it opens.
+
+	* `requests` -- `open` and `urgent` (Urgent calls) in the queue `requests` lists.
+	* `pickups_to_assign` -- the Pickups "To Assign" tab: rentals Ready for Pickup with no pickup out, or
+	  whose technician rejected it (`pickups`).
+	* `drafts` -- the draft Sales Orders `draft_orders` lists.
+	* `revenue` -- this month's total across every Sales Person, as `revenue` gives it, with its `month`.
+	"""
+	require_office()
+
+	queue = request_queue.queue()
+	this_month = revenue()
+	return {
+		"requests": {"open": len(queue), "urgent": len([r for r in queue if r["urgent"]])},
+		"pickups_to_assign": pickups(group="To Assign", limit=1)["counts"]["To Assign"],
+		"drafts": len(draft_orders()["rows"]),
+		"revenue": {"month": this_month["month"], **this_month["total"]},
+	}
+
+
+@frappe.whitelist()
+def draft_orders():
+	"""Every draft Sales Order (docstatus 0), newest first: the desk's Draft Orders workspace, read only.
+
+	The patient is the order form's answer when the draft came from the form, else the customer, as the
+	workspace shows it. `pcc_remarks` are the Sales Person's notes for Operations; `possible_duplicate` is
+	the form's flag that another Customer has this mobile under a different name. Drafts are submitted in
+	the desk, not from the phone.
+	"""
+	require_office()
+
+	rows = frappe.db.sql(
+		"""select so.name, so.order_type, so.status, so.transaction_date, so.creation, so.sales_person,
+			coalesce(nullif(trim(so.custom_of_patient_name), ''), nullif(trim(so.customer_name), ''), so.customer)
+				as patient_name,
+			so.custom_pcc_remarks as pcc_remarks, so.custom_possible_duplicate as possible_duplicate
+		from `tabSales Order` so where so.docstatus = 0
+		order by so.creation desc, so.name desc""",
+		as_dict=True,
+	)
+	for row in rows:
+		row["possible_duplicate"] = bool(cint(row.possible_duplicate))
+		row["pcc_remarks"] = (row.pcc_remarks or "").strip() or None
+	return {"rows": rows}
+
+
+@frappe.whitelist()
+def revenue(month=None):
+	"""Every Sales Person's revenue for `month` (`YYYY-MM`, this month by default): the Sales Person Doctor
+	Monthly report's own rows (`nhk.api.revenue.office_rows`), highest total first, "No Sales Person"
+	last, and their `total`. Each row and the total have the six kinds with counts and amounts, then
+	the total count and amount, paid and unpaid. No commission."""
+	require_office()
+
+	from nhk.api.revenue import month_key, office_rows, parse_month
+
+	year, number = parse_month(month)
+	rows, total = office_rows(year, number)
+	return {"month": month_key(year, number), "rows": rows, "total": total}
