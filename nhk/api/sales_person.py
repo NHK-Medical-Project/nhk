@@ -16,11 +16,12 @@ than one, is not a Sales Person. Every endpoint resolves the caller first
 unchanged; the rest of the API arrives with the V3 tickets that need it.
 """
 
+import html
 import re
 
 import frappe
 from frappe import _
-from frappe.utils import cint, cstr, flt
+from frappe.utils import cint, cstr, escape_html, flt, formatdate, getdate
 
 from nhk.api.order_form import links_of
 
@@ -254,7 +255,7 @@ def orders(stage=None, search=None, cursor=None, limit=DEFAULT_LIMIT, include_ca
 @frappe.whitelist()
 def order(name):
 	"""One of the caller's Sales Orders: what the form said, its items (no amounts), what is owed, the PCC
-	Remarks and its timeline.
+	Remarks, its timeline and the Requests raised on it.
 
 	Read-only: nothing here lets the Sales Person change the order beyond
 	`comment` and `set_pcc_remarks`, so it carries no `actions`.
@@ -279,6 +280,7 @@ def order(name):
 		"pcc_remarks": doc.get(PCC_REMARKS) or "",
 		"payment": _payment(doc),
 		"timeline": _timeline(doc.name),
+		"requests": _requests({SALES_ORDER_FIELD: doc.name}),
 	}
 
 
@@ -396,3 +398,163 @@ def form_links():
 	Both links are None while the caller has no token yet.
 	"""
 	return links_of(current_sales_person())
+
+
+# ---------------------------------------------------------------------------
+# Requests to Operations (V3 spec: Requests and Reminders on ERPNext Task)
+# ---------------------------------------------------------------------------
+
+TASK = "Task"
+#: The desk-editable list of Request kinds (doctype in this app, five seeded by fixture).
+REQUEST_TYPE = "Request Type"
+
+#: The Task fields this app adds (fixtures `Task-custom_*`). A Task with a
+#: Request Type is a Request: it sits in the shared Operations queue. A private
+#: one is a Sales Person's own Reminder (ticket 11).
+REQUEST_TYPE_FIELD = "custom_request_type"
+SALES_ORDER_FIELD = "custom_sales_order"
+RAISED_BY = "custom_raised_by_sales_person"
+PRIVATE = "custom_private"
+
+#: Task's Data field `subject` holds 140 characters.
+MAX_SUBJECT = 140
+MAX_NOTES = 2000
+
+#: What the app shows for each Task status. Operations moves a Request from
+#: Open to Working (taken) to Completed; ERPNext itself sets Overdue on any open
+#: Task whose expected end date has passed, and Pending Review is a desk step
+#: between Working and Completed.
+STATUS_SHOWN = {
+	"Open": "Open",
+	"Overdue": "Open",
+	"Working": "In Progress",
+	"Pending Review": "In Progress",
+	"Completed": "Complete",
+	"Cancelled": "Cancelled",
+}
+
+
+@frappe.whitelist()
+def request_types():
+	"""The Request types the caller can raise, and what each one asks for, in name order."""
+	current_sales_person()
+	return [
+		{"name": t.name, "needs_sales_order": bool(t.needs_sales_order), "needs_date": bool(t.needs_date)}
+		for t in frappe.get_all(
+			REQUEST_TYPE, fields=["name", "needs_sales_order", "needs_date"], order_by="name")
+	]
+
+
+@frappe.whitelist(methods=["POST"])
+def raise_request(request_type, subject, notes=None, sales_order=None, expected_date=None):
+	"""Raise a Request for Operations: a Task with a Request Type, raised by the caller, Open.
+
+	A type that needs a Sales Order is refused without one, and any Sales Order
+	given must be the caller's own. A type that needs a date (Pickup) is refused
+	without the patient's preferred date, which becomes the Task's expected end
+	date; a past date is refused. No one is assigned: the Request waits in the
+	shared Operations queue until someone takes it. Returns the Request as
+	`tasks` lists it.
+	"""
+	sales_person = current_sales_person()
+	kind = frappe.db.get_value(REQUEST_TYPE, cstr(request_type).strip() or None,
+		["name", "needs_sales_order", "needs_date"], as_dict=True)
+	if not kind:
+		frappe.throw(_("Choose a request type."))
+
+	subject = cstr(subject).strip()
+	if not subject:
+		frappe.throw(_("Write a subject for the request."))
+	if len(subject) > MAX_SUBJECT:
+		frappe.throw(_("A subject is at most {0} characters.").format(MAX_SUBJECT))
+	notes = cstr(notes).strip()
+	if len(notes) > MAX_NOTES:
+		frappe.throw(_("Notes are at most {0} characters.").format(MAX_NOTES))
+
+	sales_order = cstr(sales_order).strip() or None
+	if sales_order:
+		_own_order(sales_order)
+	elif kind.needs_sales_order:
+		frappe.throw(_("A {0} request needs the Sales Order it is about.").format(kind.name))
+
+	date = _preferred_date(expected_date)
+	if kind.needs_date and not date:
+		frappe.throw(_("A {0} request needs the patient's preferred date.").format(kind.name))
+
+	task = frappe.get_doc({
+		"doctype": TASK,
+		"subject": subject,
+		"description": _notes_html(notes),
+		"status": "Open",
+		"exp_end_date": date,
+		REQUEST_TYPE_FIELD: kind.name,
+		SALES_ORDER_FIELD: sales_order,
+		RAISED_BY: sales_person,
+	})
+	task.insert(ignore_permissions=True)
+	return _requests({"name": task.name})[0]
+
+
+@frappe.whitelist()
+def tasks():
+	"""The caller's Tasks tab: the Requests they raised, newest first, with the status the app shows."""
+	return {"requests": _requests({RAISED_BY: current_sales_person()})}
+
+
+def _preferred_date(value):
+	"""The date the patient asked for, or None when none was given; a past or unreadable one is refused."""
+	value = cstr(value).strip()
+	if not value:
+		return None
+	try:
+		date = getdate(value)
+	except (ValueError, frappe.ValidationError):
+		date = None
+	if not date:
+		frappe.throw(_("{0} is not a date.").format(value))
+	if date < getdate():
+		frappe.throw(_("The preferred date {0} is already past.").format(formatdate(date)))
+	return date
+
+
+def _notes_html(notes):
+	"""Plain notes as the Task's Text Editor description: markup kept as text, lines kept."""
+	return escape_html(notes).replace("\n", "<br>") if notes else None
+
+
+def _notes_text(description):
+	"""The Task description as plain text, whether `raise_request` or a desk edit wrote it."""
+	text = re.sub(r"<br\s*/?>|</p>|</div>", "\n", cstr(description))
+	text = html.unescape(re.sub(r"<[^>]*>", "", text))
+	return re.sub(r"\n{3,}", "\n\n", text).strip()
+
+
+def _requests(filters):
+	"""Requests (Tasks with a Request Type) matching `filters`, newest first, as the app lists them."""
+	rows = frappe.get_all(
+		TASK,
+		filters={**filters, REQUEST_TYPE_FIELD: ["is", "set"]},
+		fields=["name", "subject", "description", "status", "exp_end_date", "creation", "modified",
+			REQUEST_TYPE_FIELD, SALES_ORDER_FIELD],
+		order_by="creation desc, name desc",
+		limit=MAX_LIMIT,
+		ignore_permissions=True,
+	)
+	orders = {r[SALES_ORDER_FIELD] for r in rows if r[SALES_ORDER_FIELD]}
+	patients = dict(frappe.get_all(ORDER, filters={"name": ["in", list(orders)]},
+		fields=["name", "customer_name"], as_list=True, ignore_permissions=True)) if orders else {}
+	return [
+		{
+			"name": r.name,
+			"request_type": r[REQUEST_TYPE_FIELD],
+			"subject": r.subject,
+			"notes": _notes_text(r.description),
+			"sales_order": r[SALES_ORDER_FIELD],
+			"customer_name": patients.get(r[SALES_ORDER_FIELD]),
+			"expected_date": r.exp_end_date,
+			"status": STATUS_SHOWN.get(r.status, r.status),
+			"creation": r.creation,
+			"modified": r.modified,
+		}
+		for r in rows
+	]
