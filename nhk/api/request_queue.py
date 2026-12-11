@@ -78,17 +78,36 @@ def _actions(row, held_by, user):
 
 
 def _rows(filters, order_by):
-	"""`task_rows` with who holds each Task, whether it is an urgent call, and what the caller may do with it."""
+	"""`task_rows` with who holds each Task, whether it is an urgent call, its Sales Order's state, and what the
+	caller may do with it."""
 	rows = task_rows({**filters, PRIVATE: ["!=", 1]}, order_by=order_by)
 	holders = _holders([r["name"] for r in rows])
+	orders = _order_states({r["sales_order"] for r in rows if r["sales_order"]})
 	user = frappe.session.user
 	for row in rows:
+		# The Office tab opens an order only through `nhk.api.ops.sales_order`, which serves submitted orders
+		# alone; a Request is often raised on a fresh draft from the order form. Any other order is shown as
+		# Draft or Cancelled and not opened. (Not the order's `status`: NHK's form drafts say Pending.)
+		state = orders.get(row["sales_order"])
+		row["sales_order_submitted"] = state == "Submitted"
+		row["sales_order_state"] = state
 		held_by = holders.get(row["name"], [])
 		row["taken_by"] = held_by[0] if held_by else None
 		row["taken_by_name"] = get_fullname(held_by[0]) if held_by else None
 		row["urgent"] = row["request_type"] == URGENT_CALL
 		row["actions"] = _actions(row, held_by, user)
 	return rows
+
+
+ORDER_STATES = {0: "Draft", 1: "Submitted", 2: "Cancelled"}
+
+
+def _order_states(names):
+	"""{sales order: Draft, Submitted or Cancelled} for each of `names`."""
+	if not names:
+		return {}
+	return {o.name: ORDER_STATES[o.docstatus] for o in frappe.get_all("Sales Order",
+		filters={"name": ["in", list(names)]}, fields=["name", "docstatus"])}
 
 
 def _row(name):
