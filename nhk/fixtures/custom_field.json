@@ -1,0 +1,38 @@
+[
+ {
+  "allow_on_submit": 1,
+  "description": "The Sales Person's notes for Operations after their call with the patient. Written from the NHK Medical app or here; every edit is kept in the order's history.",
+  "docstatus": 0,
+  "doctype": "Custom Field",
+  "dt": "Sales Order",
+  "fieldname": "custom_pcc_remarks",
+  "fieldtype": "Small Text",
+  "insert_after": "created_by",
+  "label": "PCC Remarks",
+  "modified": "2026-12-10 10:00:00.000000",
+  "module": "nhk",
+  "name": "Sales Order-custom_pcc_remarks",
+  "no_copy": 0,
+  "print_hide": 1,
+  "translatable": 0
+ },
+ {
+  "allow_on_submit": 0,
+  "default": "0",
+  "description": "Set by the order form: another Customer already has this mobile number under a different name, so the form made a new Customer. Check whether it is the same patient before submitting.",
+  "docstatus": 0,
+  "doctype": "Custom Field",
+  "dt": "Sales Order",
+  "fieldname": "custom_possible_duplicate",
+  "fieldtype": "Check",
+  "insert_after": "custom_pcc_remarks",
+  "label": "Possible Duplicate",
+  "modified": "2026-12-11 10:00:00.000000",
+  "module": "nhk",
+  "name": "Sales Order-custom_possible_duplicate",
+  "no_copy": 1,
+  "print_hide": 1,
+  "read_only": 0,
+  "translatable": 0
+ }
+]

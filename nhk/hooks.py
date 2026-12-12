@@ -151,6 +151,8 @@ doc_events = {
 	# core with `db.set_value`; this records the completion time on them.
 	"Sales Order": {
 		"on_update_after_submit": "nhk.api.visits.stamp_visits_closed_by_the_order",
+		# A renewal of an order the form marked as a possible duplicate is not marked.
+		"before_insert": "nhk.api.order_form.renewal_drops_possible_duplicate",
 		# A draft from the public order form books its products against a
 		# placeholder Item; the office must swap in the real Items first.
 		"before_submit": [
@@ -222,10 +224,19 @@ scheduler_events = {
 # Overriding Methods
 # ------------------------------
 #
-# The rental device table's undo buttons, each now with a reason on the order's
-# timeline (`nhk.api.order_undo`, .scratch/order-status-guards). The fork's
-# versions check no permission and record nothing.
+from nhk.api.sales_order_lock import FORK as _SALES_ORDER, LOCKED as _LOCKED_SALES_ORDER_ACTIONS
+
+# The fork's unchecked Sales Order actions, refused to anyone outside Operations
+# (`nhk.api.sales_order_lock`).
 override_whitelisted_methods = {
+	"%s.%s" % (_SALES_ORDER, _name): "nhk.api.sales_order_lock.%s" % _name
+	for _name in _LOCKED_SALES_ORDER_ACTIONS
+}
+
+# The rental device table's undo buttons, each now with a reason on the order's
+# timeline (`nhk.api.order_undo`, .scratch/order-status-guards), and Submitted to
+# Office, all replaced by hand. The fork's versions record nothing.
+override_whitelisted_methods |= {
 	"erpnext.selling.doctype.sales_order.sales_order.update_status_to_pickup":
 		"nhk.api.order_undo.back_to_pickup",
 	"erpnext.selling.doctype.sales_order.sales_order.update_status_back_to_ready_for_pickup":
@@ -335,6 +346,23 @@ fixtures = [
 		"filters": [["name", "in", ["NHK Technician", "NHK Admin", "NHK Super admin", "NHK Sales Person"]]],
 	},
 	{"dt": "Technician Category"},
+	# V3: a Sales Person login is the NHK Sales profile, which carries only the
+	# NHK Sales Person role -- no desk access, no permissions (nhk.api.sales_person).
+	{"dt": "Role Profile", "filters": [["name", "in", ["NHK Sales"]]]},
+	# V3: the Sales Person's notes for Operations on a Sales Order, written from
+	# the app (nhk.api.sales_person.set_pcc_remarks) or in the desk; and the mark
+	# the order form sets when the mobile is another Customer's (nhk.api.order_form).
+	{"dt": "Custom Field", "filters": [["name", "in", [
+		"Sales Order-custom_pcc_remarks", "Sales Order-custom_possible_duplicate",
+	]]]},
+	# V3: Operations' Draft Orders workspace and the Custom HTML Block it shows,
+	# which lived only in the database until now. As fixtures, every migrate puts
+	# them back as shipped here, so a desk edit to the block is lost on the next
+	# migrate: change the files instead. The files keep the records' own creation,
+	# owner and child row name, so a migrate re-inserts the same rows; a
+	# `bench export-fixtures` drops those, so re-add them after one.
+	{"dt": "Custom HTML Block", "filters": [["name", "in", ["Draft Orders"]]]},
+	{"dt": "Workspace", "filters": [["name", "in", ["Draft Orders"]]]},
 ]
 
 

@@ -8,7 +8,13 @@ form is the Diagnostic Study → Sleep Study branch of this one.
 A submission is a **draft Sales Order** (docstatus 0) with `sales_person` set,
 so the Sales Order list is the one common sheet every form feeds. Every answer
 is stored on the order, in the *Order Form* tab (`custom_of_*` fields, patch
-`add_order_form_fields`). The patient is a Customer, matched by mobile.
+`add_order_form_fields`). The patient is a Customer, matched by mobile and
+name (see `_customer_for`).
+
+**One submission a day per phone and link** (V3 ticket 08). A second
+submission with the same mobile through the same Sales Person's link within
+REPEAT_HOURS is refused with AlreadySubmitted, so repeated taps make no repeated
+drafts. The per-IP rate limit on `submit` stays as well.
 
 **Items without amounts.** NHK's Items are mostly single serial-numbered
 devices that the office assigns later, so the form offers the Google Forms'
@@ -27,10 +33,9 @@ a random token in `custom_order_form_token`; the office copies the link,
 `/order-form?token=<token>`, from the Sales Person form and can replace the
 token when a link leaks. No login.
 
-The sales person app (to come) follows their orders logged in: `my_orders`,
-`order` and `comment`. There, identity is the NHK User → User → Employee →
-Sales Person chain that `NHKUser.on_submit` builds for the `NHK Sales` role
-profile; never roles.
+Logged in, a sales person follows their orders through the Sales Person API
+(`nhk.api.sales_person`), which took over `my_orders`, `order` and `comment`
+from this module in V3.
 """
 
 import secrets
@@ -39,7 +44,7 @@ import frappe
 from frappe import _
 from frappe.email.email_body import get_email, get_message_id
 from frappe.rate_limiter import rate_limit
-from frappe.utils import cint, cstr, get_url, getdate, today
+from frappe.utils import add_to_date, cstr, get_url, getdate, now_datetime, today
 
 ORDER = "Sales Order"
 TOKEN_FIELD = "custom_order_form_token"
@@ -94,10 +99,13 @@ MAX_LONG_TEXT = 1000
 MAX_OTHER_PRODUCTS = 5
 
 SUBMITS_PER_HOUR = 30
+#: A mobile number sends one Sales Person's form once in this many hours.
+REPEAT_HOURS = 24
+#: The office's numbers, as the form's header gives them.
+SUPPORT_NUMBERS = "8884880013 or 8884880024"
 
-DEFAULT_LIMIT = 50
-MAX_LIMIT = 200
-MAX_COMMENT = 2000
+#: The Sales Order check set when the form made a new Customer on a mobile another one already has.
+POSSIBLE_DUPLICATE = "custom_possible_duplicate"
 
 
 def choices():
@@ -111,12 +119,12 @@ def choices():
 	}
 
 
-class NotASalesPerson(frappe.PermissionError):
-	"""The session user has no enabled Sales Person record."""
-
-
 class BadFormLink(frappe.PermissionError):
 	"""The form link's token matches no enabled Sales Person."""
+
+
+class AlreadySubmitted(frappe.ValidationError):
+	"""This mobile number sent this Sales Person's form within REPEAT_HOURS."""
 
 
 # ---------------------------------------------------------------------------
@@ -189,11 +197,14 @@ def submit(token, form):
 	"""
 	sales_person = form_sales_person(token)
 	answers = _read(frappe.parse_json(form) if isinstance(form, str) else form)
+	_refuse_a_repeat(sales_person, answers.mobile)
 	requested = _requested(answers)
+	customer, possible_duplicate = _customer_for(answers)
 
 	order = frappe.new_doc(ORDER)
 	order.update({
-		"customer": _customer_for(answers),
+		"customer": customer,
+		POSSIBLE_DUPLICATE: possible_duplicate,
 		"order_type": KINDS[answers.kind],
 		"transaction_date": today(),
 		"delivery_date": answers.study_date or getdate(today()),
@@ -509,30 +520,72 @@ def _time(value, label):
 		frappe.throw(_("{0} is not a time.").format(label))
 
 
+def _refuse_a_repeat(sales_person, mobile):
+	"""Throw AlreadySubmitted if `mobile` sent `sales_person`'s form in the last REPEAT_HOURS.
+
+	Any earlier order from the form counts, whoever the patient was, unless it is
+	cancelled (submitted and cancelled, or a draft set to Cancelled; owner,
+	2026-12-11). Locking the Sales Person row until the
+	order is committed makes two taps at once wait for each other, so the second
+	sees the first.
+	"""
+	frappe.db.get_value("Sales Person", sales_person, "name", for_update=True)
+	since = add_to_date(now_datetime(), hours=-REPEAT_HOURS)
+	# A blank status (old data) is not Cancelled, so such an order still counts.
+	if frappe.db.sql(
+		"""
+		select name from `tabSales Order`
+		where sales_person = %s and custom_from_order_form = 1 and custom_of_mobile = %s and creation > %s
+			and docstatus != 2 and ifnull(status, '') != 'Cancelled'
+		limit 1
+		""",
+		(sales_person, mobile, since),
+	):
+		frappe.throw(
+			_("We have already received a request from this mobile number in the last {0} hours. "
+				"There is no need to send it again: NHK Medical will contact you. "
+				"To change anything, call {1}.").format(REPEAT_HOURS, SUPPORT_NUMBERS),
+			AlreadySubmitted, title=_("Already received"))
+
+
+def _name_key(name):
+	"""`name` as the form compares names: case and spaces do not count."""
+	return " ".join(cstr(name).split()).casefold()
+
+
 def _customer_for(a):
-	"""The Customer for this patient: the one with this mobile, or a new one.
+	"""(Customer, possible duplicate) for this patient.
+
+	The Customer with this mobile and this name (`_name_key`; the newest, should
+	there be two), else a new one. When another Customer already has the mobile
+	under a different name -- family members often share a phone -- the patients
+	are not merged: the new Customer is made and the order is marked a possible
+	duplicate for Operations to check. Existing Customers are never renamed.
 
 	A Sales Order fetches `customer_mobile_no`, `delivery_address` and
 	`permanent_address` from the Customer on every save, so a new patient's are
 	set there; an existing patient's blank ones are filled in. What the form
 	said is on the order in `custom_of_*` either way.
 	"""
-	existing = frappe.db.sql(
+	same_mobile = frappe.db.sql(
 		"""
-		select name, delivery_address, permanent_address, alternate_mobile_no from `tabCustomer`
+		select name, customer_name, delivery_address, permanent_address, alternate_mobile_no
+		from `tabCustomer`
 		where disabled = 0 and replace(replace(mobile_number, ' ', ''), '+91', '') = %s
-		order by modified desc limit 1
+		order by modified desc
 		""",
 		a.mobile,
 		as_dict=True,
 	)
+	patient = _name_key(a.patient_name)
+	existing = next((c for c in same_mobile if _name_key(c.customer_name) == patient), None)
 	details = {"delivery_address": a.delivery_address, "permanent_address": a.permanent_address,
 		"alternate_mobile_no": a.alternate_mobile or a.whatsapp}
 	if existing:
-		blank = {k: v for k, v in details.items() if v and not cstr(existing[0].get(k)).strip()}
+		blank = {k: v for k, v in details.items() if v and not cstr(existing.get(k)).strip()}
 		if blank:
-			frappe.db.set_value("Customer", existing[0].name, blank)
-		return existing[0].name
+			frappe.db.set_value("Customer", existing.name, blank)
+		return existing.name, 0
 
 	customer = frappe.get_doc({
 		"doctype": "Customer",
@@ -546,7 +599,21 @@ def _customer_for(a):
 	})
 	customer.flags.ignore_permissions = True
 	customer.insert()
-	return customer.name
+	return customer.name, int(bool(same_mobile))
+
+
+def renewal_drops_possible_duplicate(doc, method=None):
+	"""`before_insert` on Sales Order: a renewal is not marked a possible duplicate.
+
+	Renew (`create_renewal_order` in the fork) copies every field of the order,
+	`no_copy` ones too. A renewal is the same patient's next period, checked when
+	the first order was, so the mark is cleared (owner, 2026-12-11). A renewal is an
+	order with `previous_order_id`, as in `nhk.api.order_steps`. An Amend
+	(`amended_from`) is the same order again and keeps the mark; a desk Duplicate
+	drops it already, as the field is `no_copy`.
+	"""
+	if doc.get("previous_order_id") and not doc.get("amended_from"):
+		doc.set(POSSIBLE_DUPLICATE, 0)
 
 
 def refuse_placeholder_on_submit(doc, method=None):
@@ -555,124 +622,3 @@ def refuse_placeholder_on_submit(doc, method=None):
 	if rows:
 		frappe.throw(_("Replace the order form request in row {0} with the actual item before submitting.").format(
 			", ".join(str(i) for i in rows)))
-
-
-# ---------------------------------------------------------------------------
-# following an order (logged in, for the sales person app)
-# ---------------------------------------------------------------------------
-
-def current_sales_person(user: str | None = None) -> str:
-	"""Return the `Sales Person` name for the calling user, or throw NotASalesPerson."""
-	user = user or frappe.session.user
-	if user in ("Guest", "Administrator"):
-		frappe.throw(_("No sales person is linked to {0}.").format(user), NotASalesPerson)
-
-	names = frappe.db.sql(
-		"""
-		select sp.name from `tabSales Person` sp
-		join `tabEmployee` e on e.name = sp.employee
-		where e.user_id = %s and sp.enabled = 1 and sp.is_group = 0
-		limit 2
-		""",
-		user,
-		pluck=True,
-	)
-	if not names:
-		frappe.throw(_("No sales person is linked to {0}.").format(user), NotASalesPerson)
-	if len(names) > 1:
-		# Two Sales Person records on one login would make "whose order is this"
-		# ambiguous. Fail loudly rather than pick one.
-		frappe.throw(_("More than one sales person is linked to {0}. Ask the office to fix it.").format(user),
-			NotASalesPerson)
-	return names[0]
-
-
-def _own_order(name):
-	"""The Sales Order `name`, if it belongs to the caller; else a PermissionError."""
-	sales_person = current_sales_person()
-	order = frappe.db.get_value(ORDER, cstr(name), ["name", "sales_person", "docstatus"], as_dict=True)
-	if not order or order.sales_person != sales_person:
-		frappe.throw(_("Sales Order {0} is not one of yours.").format(name), frappe.PermissionError)
-	return order
-
-
-@frappe.whitelist()
-def my_orders(status=None, drafts_only=0, limit=DEFAULT_LIMIT):
-	"""The caller's Sales Orders, newest first. `drafts_only` keeps those the office has not submitted."""
-	filters = {"sales_person": current_sales_person(), "docstatus": ["<", 2]}
-	if cint(drafts_only):
-		filters["docstatus"] = 0
-	if status:
-		filters["status"] = status
-	return frappe.get_all(
-		ORDER,
-		filters=filters,
-		fields=["name", "customer", "customer_name", "customer_mobile_no", "order_type", "status", "docstatus",
-			"transaction_date", "delivery_date", "custom_of_kind", "custom_of_products", "custom_of_doctor",
-			"modified"],
-		order_by="creation desc",
-		limit=min(cint(limit) or DEFAULT_LIMIT, MAX_LIMIT),
-		ignore_permissions=True,
-	)
-
-
-@frappe.whitelist()
-def order(name):
-	"""One of the caller's Sales Orders: what the form said, its items (no amounts), and its timeline."""
-	_own_order(name)
-	doc = frappe.get_doc(ORDER, name)
-	return {
-		"name": doc.name,
-		"customer": doc.customer,
-		"customer_name": doc.customer_name,
-		"customer_mobile_no": doc.customer_mobile_no,
-		"order_type": doc.order_type,
-		"status": doc.status,
-		"is_draft": doc.docstatus == 0,
-		"transaction_date": doc.transaction_date,
-		"delivery_date": doc.delivery_date,
-		"form": {f.fieldname[len("custom_of_"):]: doc.get(f.fieldname) for f in doc.meta.fields
-			if f.fieldname.startswith("custom_of_") and f.fieldtype not in ("Section Break", "Column Break", "Tab Break")},
-		"items": [{"item_code": i.item_code, "item_name": i.item_name, "description": i.description, "qty": i.qty}
-			for i in doc.items],
-		"timeline": _timeline(doc.name),
-	}
-
-
-@frappe.whitelist(methods=["POST"])
-def comment(name, text):
-	"""Add the caller's comment to one of their Sales Orders; it shows on the desk timeline."""
-	_own_order(name)
-	text = cstr(text).strip()
-	if not text:
-		frappe.throw(_("Write a comment first."))
-	if len(text) > MAX_COMMENT:
-		frappe.throw(_("A comment is at most {0} characters.").format(MAX_COMMENT))
-
-	added = frappe.get_doc(ORDER, name).add_comment("Comment", frappe.utils.escape_html(text))
-	return {"name": added.name, "creation": added.creation}
-
-
-def _timeline(name):
-	"""Comments and status changes on the order, oldest first."""
-	entries = [
-		{"kind": "comment", "at": c.creation, "by": frappe.utils.get_fullname(c.owner), "text": c.content}
-		for c in frappe.get_all(
-			"Comment",
-			filters={"reference_doctype": ORDER, "reference_name": name, "comment_type": "Comment"},
-			fields=["creation", "owner", "content"],
-			ignore_permissions=True,
-		)
-	]
-	for v in frappe.get_all(
-		"Version",
-		filters={"ref_doctype": ORDER, "docname": name},
-		fields=["creation", "owner", "data"],
-		ignore_permissions=True,
-	):
-		for field, old, new in (frappe.parse_json(v.data) or {}).get("changed", []):
-			if field in ("status", "docstatus"):
-				entries.append({"kind": "status", "at": v.creation, "by": frappe.utils.get_fullname(v.owner),
-					"field": field, "from": old, "to": new})
-	entries.sort(key=lambda e: e["at"])
-	return entries

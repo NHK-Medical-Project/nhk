@@ -25,6 +25,7 @@ from frappe.utils import add_days, cint, flt, getdate
 from frappe.utils import today as _today  # `today` is the Today board's endpoint
 
 from nhk.api.guards import OPEN_STATUSES, RESPONSE_PENDING, NotATechnician, current_technician
+from nhk.api.sales_person import sales_person_of
 
 #: The role that opens the Office tab.
 OFFICE_ROLE = "NHK Admin"
@@ -54,12 +55,13 @@ def require_office() -> None:
 
 @frappe.whitelist()
 def whoami():
-	"""Which halves of the app the caller gets: technician, office, or both.
+	"""Which parts of the app the caller gets: technician, office, sales person, or a mix.
 
 	Never throws for a signed-in user, so the app can call it right after login
 	and build its tabs from the answer. A login linked to no Technician Details
 	record, or to more than one, is not a technician here, as `current_technician`
-	decides.
+	decides; a login that is not exactly one enabled Sales Person is not a sales
+	person, as `nhk.api.sales_person` decides. Neither is decided by role.
 	"""
 	try:
 		technician_id = current_technician()
@@ -69,10 +71,13 @@ def whoami():
 		# back in `_server_messages` and the app shows it as an error.
 		frappe.clear_messages()
 
+	sales_person = sales_person_of()
 	return {
 		"is_technician": bool(technician_id),
 		"is_office": is_office(),
 		"technician_id": technician_id,
+		"is_sales_person": bool(sales_person),
+		"sales_person": sales_person,
 	}
 
 
