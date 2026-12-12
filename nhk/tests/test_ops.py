@@ -80,7 +80,9 @@ def test_whoami_for_an_office_user_who_is_not_a_technician(cleanup):
 	from nhk.api import ops
 
 	me = _as(office_only(), ops.whoami)
-	assert me == {"is_technician": False, "is_office": True, "technician_id": None}, me
+	# Whether they are also a sales person is `test_sales_person`'s.
+	mine = {k: me[k] for k in ("is_technician", "is_office", "technician_id")}
+	assert mine == {"is_technician": False, "is_office": True, "technician_id": None}, me
 
 
 def test_whoami_for_a_technician_without_the_office_role(cleanup):

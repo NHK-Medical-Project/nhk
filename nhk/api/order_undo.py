@@ -17,6 +17,7 @@ import frappe
 from frappe import _
 
 from nhk.api.order_steps import DeviceOnAnotherOrder, _refuse, device_out_elsewhere
+from nhk.api.sales_order_lock import assert_operations
 
 
 def refuse_if_out_elsewhere(item_code, sales_order):
@@ -32,6 +33,7 @@ def refuse_if_out_elsewhere(item_code, sales_order):
 
 
 def _guarded(item_code, sales_order):
+	assert_operations()
 	frappe.has_permission("Sales Order", "write", sales_order, throw=True)
 	refuse_if_out_elsewhere(item_code, sales_order)
 
@@ -70,4 +72,5 @@ def back_to_active(item_code, docname, child_name):
 	call there too."""
 	from nhk.api.pickup import release_item_pickup
 
+	assert_operations()
 	return release_item_pickup(docname, child_name)
