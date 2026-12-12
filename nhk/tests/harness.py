@@ -99,11 +99,17 @@ class Cleanup:
 			except Exception as exc:
 				leaked.append("%s %s.%s (%s)" % (doctype, name, fieldname, type(exc).__name__))
 
+		# `delete_doc` queues the removal of what points at a record by name (its
+		# ToDos, shares, notifications) unless `in_test` is set, and frees the name
+		# for the next record of its series. Queued, it would run later and could
+		# hit the next test's record of the same name; run now, it cannot.
+		in_test, frappe.flags.in_test = frappe.flags.in_test, True
 		for doctype, name in reversed(self._records):
 			try:
 				frappe.delete_doc(doctype, name, force=True, ignore_permissions=True, delete_permanently=True)
 			except Exception as exc:
 				leaked.append("%s %s (%s)" % (doctype, name, type(exc).__name__))
+		frappe.flags.in_test = in_test
 
 		for doctype, name in self._rows:
 			try:

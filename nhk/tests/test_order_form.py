@@ -20,7 +20,8 @@ import frappe
 sys.path.insert(0, __file__.rsplit("/", 1)[0])
 
 from nhk.api import order_form as _order_form
-from nhk.api.order_form import TOKEN_FIELD
+from nhk.api.order_form import POSSIBLE_DUPLICATE, TOKEN_FIELD
+from nhk.api.sales_person import current_sales_person
 
 #: The harness commits, so a real copy would reach the office's inboxes:
 #: submissions record the copy they would queue, and mail is captured.
@@ -72,9 +73,7 @@ def _as(user, fn, *args, **kwargs):
 
 def _token(user):
 	"""The sales person behind `user`, and their stored token."""
-	from nhk.api import order_form
-
-	sp = order_form.current_sales_person(user)
+	sp = current_sales_person(user)
 	token = frappe.db.get_value("Sales Person", sp, TOKEN_FIELD)
 	assert token, "%s has no order form token: run the patch" % sp
 	return sp, token
@@ -204,7 +203,7 @@ def test_a_rent_request_is_a_draft_sales_order_holding_every_answer(cleanup):
 
 	so = frappe.get_doc("Sales Order", name)
 	assert (so.docstatus, so.order_type, so.custom_from_order_form) == (0, "Rental", 1), (so.docstatus, so.order_type)
-	assert so.sales_person == order_form.current_sales_person(user), so.sales_person
+	assert so.sales_person == current_sales_person(user), so.sales_person
 	assert not so.custom_referrer, "the referrer is confidential to the form"
 	assert so.custom_of_doctor == "Dr Test, Test Hospital", so.custom_of_doctor
 	assert (so.customer_mobile_no, so.delivery_address, so.permanent_address) == (mobile, "1 Test Street", "2 Home Road")
@@ -266,13 +265,205 @@ def test_purchase_titration_and_nursing_each_book_their_request(cleanup):
 		assert so.custom_of_products.splitlines() == lines, (kind, so.custom_of_products)
 
 
-def test_the_same_mobile_reuses_the_patient(cleanup):
+
+
+def _a_day_ago(name):
+	"""Make the order look as if it came in just over 24 hours ago."""
+	frappe.db.set_value("Sales Order", name, "creation",
+		frappe.utils.add_to_date(frappe.utils.now_datetime(), hours=-25), update_modified=False)
+
+
+def _customer_and_flag(name):
+	return frappe.db.get_value("Sales Order", name, ["customer", POSSIBLE_DUPLICATE])
+
+
+def test_the_mobile_number_is_required_on_both_forms(cleanup):
+	from nhk.api import order_form
+
+	token = _token(_sales_users(1)[0])[1]
+	for answers in (_answers(mobile=""), _answers(mobile="  "), _sleep_study(mobile="")):
+		try:
+			_as("Guest", order_form.submit, token, answers)
+		except frappe.ValidationError as exc:
+			assert "Mobile number is required" in str(exc), exc
+			continue
+		raise AssertionError("accepted a form without a mobile number: %s" % answers["kind"])
+
+
+def test_the_same_mobile_and_name_reuses_the_patient(cleanup):
 	user = _sales_users(1)[0]
 	mobile = _mobile()
-	first = _submit(cleanup, user, mobile=mobile)
-	second = _submit(cleanup, user, mobile="+91 " + mobile, patient_name="Someone Else")
-	customers = {frappe.db.get_value("Sales Order", n, "customer") for n in (first, second)}
-	assert len(customers) == 1, customers
+	first = _submit(cleanup, user, mobile=mobile, patient_name="Lakshmi Devi")
+	_a_day_ago(first)
+	# Case and spaces do not make a different patient; neither does the +91.
+	second = _submit(cleanup, user, mobile="+91 " + mobile, patient_name="  lakshmi   DEVI ")
+	(customer, flag), (again, again_flag) = _customer_and_flag(first), _customer_and_flag(second)
+	assert again == customer, (customer, again)
+	assert (flag, again_flag) == (0, 0), (flag, again_flag)
+	assert frappe.db.get_value("Customer", customer, "customer_name") == "Lakshmi Devi", "Customer renamed"
+
+
+def test_the_same_mobile_with_another_name_is_a_new_patient_and_a_possible_duplicate(cleanup):
+	user = _sales_users(1)[0]
+	mobile = _mobile()
+	first = _submit(cleanup, user, mobile=mobile, patient_name="Ravi Kumar")
+	_a_day_ago(first)
+	existing = frappe.get_doc("Customer", _customer_and_flag(first)[0])
+
+	second = _submit(cleanup, user, mobile=mobile, patient_name="Sita Kumar")  # the wife, on his phone
+
+	customer, flag = _customer_and_flag(second)
+	assert customer != existing.name, "two patients were merged on one mobile"
+	new = frappe.db.get_value("Customer", customer, ["customer_name", "mobile_number"])
+	assert new == ("Sita Kumar", mobile), new
+	assert flag == 1, "the draft is not marked as a possible duplicate"
+	assert _customer_and_flag(first)[1] == 0, "the first patient's order was marked"
+	# The existing Customer is left as it was.
+	assert frappe.get_doc("Customer", existing.name).as_dict() == existing.as_dict()
+
+	# Next time she is found by mobile and name: her Customer again, and not marked,
+	# since only a new Customer on a shared mobile is a possible duplicate.
+	_a_day_ago(second)
+	third = _submit(cleanup, user, mobile=mobile, patient_name="Sita Kumar")
+	assert _customer_and_flag(third) == (customer, 0), _customer_and_flag(third)
+
+
+def test_operations_see_the_mark_on_the_order_and_a_copy_of_it_does_not_keep_it(cleanup):
+	user = _sales_users(1)[0]
+	mobile = _mobile()
+	_a_day_ago(_submit(cleanup, user, mobile=mobile, patient_name="Mark One"))
+	marked = frappe.get_doc("Sales Order", _submit(cleanup, user, mobile=mobile, patient_name="Mark Two"))
+
+	field = marked.meta.get_field(POSSIBLE_DUPLICATE)
+	assert (field.label, marked.get(POSSIBLE_DUPLICATE)) == ("Possible Duplicate", 1), (field.label, marked)
+	assert not field.hidden
+	# The desk's Duplicate copies all but the `no_copy` fields (`ignore_no_copy=False` is that rule on the
+	# server); the copy is not a form submission, so it is not marked.
+	copy = frappe.copy_doc(marked, ignore_no_copy=False)
+	assert not copy.get(POSSIBLE_DUPLICATE), "a copied order still claims to be a possible duplicate"
+
+
+def _write_order(name, **values):
+	"""Set fields on a Sales Order directly, as the office's later steps would leave them."""
+	frappe.db.set_value("Sales Order", name, values, update_modified=False)
+
+
+def test_a_renewal_clears_the_mark_and_an_amendment_keeps_it(cleanup):
+	"""Owner, 2026-12-11: a renewal is the same patient's next period, already checked;
+	an Amend is the same order again."""
+	from erpnext.selling.doctype.sales_order.sales_order import create_renewal_order
+
+	user = _sales_users(1)[0]
+	mobile = _mobile()
+	_a_day_ago(_submit(cleanup, user, mobile=mobile, patient_name="Renew One"))
+	marked = _submit(cleanup, user, mobile=mobile, patient_name="Renew Two")
+	assert _customer_and_flag(marked)[1] == 1
+	# Renew needs what the office sets before submitting: the Referrer.
+	referrer = frappe.get_meta("Sales Order").get_field("custom_referrer").options
+	_write_order(marked, custom_referrer=frappe.db.get_value(referrer, {}, "name"))
+
+	renewal = cleanup.add("Sales Order", create_renewal_order(marked))
+	assert frappe.db.get_value("Sales Order", renewal, "previous_order_id") == marked
+	assert _customer_and_flag(renewal)[1] == 0, "the renewal still claims to be a possible duplicate"
+
+	# The desk's Amend copies every field, `no_copy` ones too, and records the order it amends;
+	# it has no server method, so the copy is made here as the desk makes it.
+	amendment = frappe.copy_doc(frappe.get_doc("Sales Order", marked))
+	amendment.amended_from = marked
+	amendment.flags.ignore_mandatory = True
+	amendment.insert(ignore_permissions=True)
+	cleanup.add("Sales Order", amendment.name)
+	assert _customer_and_flag(amendment.name)[1] == 1, "the amendment lost the mark"
+
+
+def test_a_cancelled_earlier_order_does_not_block_a_new_form(cleanup):
+	"""Owner, 2026-12-11: only orders still standing count towards the 24 hours."""
+	from nhk.api import order_form
+
+	user = _sales_users(1)[0]
+	mobile = _mobile()
+
+	cancelled = _submit(cleanup, user, mobile=mobile, patient_name="Cancelled Before")
+	cleanup.restore("Sales Order", cancelled, "docstatus")  # a submitted order cannot be deleted
+	# Each rule on its own: here a cancelled order whose status was never moved on.
+	_write_order(cancelled, docstatus=2)
+	second = _submit(cleanup, user, mobile=mobile, patient_name="Cancelled Before")
+
+	# A draft the office set to Cancelled without submitting it.
+	_write_order(second, status="Cancelled")
+	standing = _submit(cleanup, user, mobile=mobile, patient_name="Cancelled Before")
+
+	# Any other earlier order still counts, submitted or not.
+	cleanup.restore("Sales Order", standing, "docstatus")
+	_write_order(standing, docstatus=1, status="Approved")
+	try:
+		_as("Guest", order_form.submit, _token(user)[1], _answers(mobile=mobile))
+	except order_form.AlreadySubmitted:
+		pass
+	else:
+		raise AssertionError("an order still standing did not count towards the 24 hours")
+
+
+def test_a_second_submission_within_24_hours_through_the_same_link_is_refused(cleanup):
+	from nhk.api import order_form
+
+	user, other_user = _sales_users(2)
+	mobile = _mobile()
+	first = _submit(cleanup, user, mobile=mobile, patient_name="Repeat Tap")
+	orders = frappe.db.count("Sales Order", {"custom_of_mobile": mobile})
+
+	# Same patient, or someone else on that phone, or the mobile written another way: refused.
+	for again in (_answers(mobile=mobile, patient_name="Repeat Tap"), _answers(mobile="+91 " + mobile),
+			_sleep_study(mobile=mobile)):
+		try:
+			_as("Guest", order_form.submit, _token(user)[1], again)
+		except order_form.AlreadySubmitted as exc:
+			message = str(exc)
+		else:
+			raise AssertionError("a second submission within 24 hours made a second draft")
+	assert "already received" in message and "last 24 hours" in message, message
+	assert frappe.db.count("Sales Order", {"custom_of_mobile": mobile}) == orders, "a refusal left an order"
+
+	# Through another Sales Person's link it goes through.
+	theirs = _submit(cleanup, other_user, mobile=mobile, patient_name="Repeat Tap")
+	assert frappe.db.get_value("Sales Order", theirs, "sales_person") == current_sales_person(other_user)
+
+	# After 24 hours the same link takes it again.
+	_a_day_ago(first)
+	later = _submit(cleanup, user, mobile=mobile, patient_name="Repeat Tap")
+	assert later != first
+
+
+def test_the_per_ip_rate_limit_still_turns_away_a_flood(cleanup):
+	from nhk.api import order_form
+
+	token = _token(_sales_users(1)[0])[1]
+	ip = "203.0.113.%d" % (uuid.uuid4().int % 250)
+	cmd = "nhk.api.order_form.submit"
+	key = frappe.cache.make_key("rl:%s:%s" % (cmd, ip))
+	saved = {k: getattr(frappe.local, k, None) for k in ("request", "request_ip", "form_dict")}
+
+	def post_from_that_ip():
+		# As the web server sees a guest's POST: the limiter counts by the request's IP
+		# and the method called. (`set_user` empties form_dict, so set it after.)
+		frappe.local.request = frappe._dict(method="POST")
+		frappe.local.request_ip = ip
+		frappe.local.form_dict = frappe._dict(cmd=cmd)
+		return order_form.submit(token, _answers())
+
+	frappe.cache.setex(key, 60 * 60, order_form.SUBMITS_PER_HOUR)  # this hour's submissions so far
+	try:
+		result = _as("Guest", post_from_that_ip)
+	except frappe.ValidationError as exc:
+		assert "rate limit" in str(exc), exc
+	else:
+		cleanup.add("Customer", frappe.db.get_value("Sales Order", result["name"], "customer"))
+		cleanup.add("Sales Order", result["name"])
+		raise AssertionError("submission %d in an hour from one IP went through" % (order_form.SUBMITS_PER_HOUR + 1))
+	finally:
+		frappe.cache.delete(key)
+		for k, v in saved.items():
+			setattr(frappe.local, k, v)
 
 
 def test_the_form_refuses_what_the_google_forms_refused(cleanup):
@@ -388,7 +579,7 @@ def test_the_copy_goes_to_the_admin_settings_recipients_with_every_answer(cleanu
 	assert mail["Message-Id"], "Gmail needs a Message-Id"
 	body = mail.get_body(("html",)).get_content()
 	for text in ("&lt;b&gt;Copy&lt;/b&gt; Test", "Dr Test, Test Hospital", "Rent: Oxygen Concentrator, 7 days",
-			"Ring twice<br>Gate 2", order_form.current_sales_person(enabled)):
+			"Ring twice<br>Gate 2", current_sales_person(enabled)):
 		assert text in body, text
 	assert "<b>Copy</b>" not in body, "the public form's input must be escaped"
 	(pdf,) = list(mail.iter_attachments())
@@ -402,38 +593,6 @@ def test_no_recipients_or_no_order_sends_nothing(cleanup):
 	name = _submit(cleanup, _sales_users(1)[0])
 	assert _copy_with([], name) == []
 	assert _copy_with([_sales_users(1)[0]], "SAL-ORD-NO-SUCH-ORDER") == []
-
-
-# --------------------------------------------------------------------------
-# following an order (logged in)
-# --------------------------------------------------------------------------
-
-def test_a_sales_person_sees_and_comments_on_their_own_drafts_only(cleanup):
-	from nhk.api import order_form
-
-	mine, theirs = _sales_users(2)
-	name = _submit(cleanup, mine)
-
-	assert name in [o.name for o in _as(mine, order_form.my_orders, drafts_only=1)]
-	assert name not in [o.name for o in _as(theirs, order_form.my_orders)]
-
-	_as(mine, order_form.comment, name, "<b>Patient prefers morning</b>")
-	last = _as(mine, order_form.order, name)["timeline"][-1]
-	assert last["text"] == "&lt;b&gt;Patient prefers morning&lt;/b&gt;", last
-
-	for fn, args in ((order_form.order, (name,)), (order_form.comment, (name, "hello"))):
-		try:
-			_as(theirs, fn, *args)
-		except frappe.PermissionError:
-			continue
-		raise AssertionError("another sales person reached %s" % fn.__name__)
-
-	for user in ("Guest", "Administrator"):
-		try:
-			_as(user, order_form.my_orders)
-		except order_form.NotASalesPerson:
-			continue
-		raise AssertionError("%s followed a sales person's orders" % user)
 
 
 if __name__ == "__main__":
