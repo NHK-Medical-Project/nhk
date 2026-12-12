@@ -208,7 +208,7 @@ def test_a_new_assignment_notifies_every_device_of_the_technician_after_commit(c
 	sent = captured.to(PILOT_USER)
 	assert {s["token"] for s in sent} >= {phone, tablet}, "not every device was notified: %s" % sent
 	for s in sent:
-		assert s["visit_name"] == visit and s["data"]["visit_id"] == visit, s
+		assert s["name"] == visit and s["data"]["visit_id"] == visit, s
 
 
 def test_the_notification_says_when_who_where_and_what(cleanup):

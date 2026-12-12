@@ -13,3 +13,6 @@ nhk.patches.v1_0.seed_expense_claim_accounts
 nhk.patches.v1_0.expense_claims_follow_hrms
 nhk.patches.v1_0.add_sales_person_order_form_token
 nhk.patches.v1_0.add_order_form_fields
+nhk.patches.v3_0.seed_request_types
+nhk.patches.v3_0.task_permissions_for_operations
+nhk.patches.v3_0.mark_urgent_call_urgent

@@ -80,7 +80,9 @@ def test_whoami_for_an_office_user_who_is_not_a_technician(cleanup):
 	from nhk.api import ops
 
 	me = _as(office_only(), ops.whoami)
-	assert me == {"is_technician": False, "is_office": True, "technician_id": None}, me
+	# Whether they are also a sales person is `test_sales_person`'s.
+	mine = {k: me[k] for k in ("is_technician", "is_office", "technician_id")}
+	assert mine == {"is_technician": False, "is_office": True, "technician_id": None}, me
 
 
 def test_whoami_for_a_technician_without_the_office_role(cleanup):
@@ -324,6 +326,13 @@ def test_only_the_office_reads_orders(cleanup):
 ASSIGNEE = "NHK-TEC-002"  # test_staff_api.PILOT_TECH
 
 
+def _queued_pushes():
+	"""The `event` of each push waiting for the commit (`nhk.api.notify._deliver`)."""
+	from nhk.api import notify
+
+	return [f.args[0] for f in frappe.db.after_commit._functions if getattr(f, "func", None) is notify._deliver]
+
+
 def _unassigned(order_type):
 	"""A recent submitted order the desk would offer Assign Technician on."""
 	from nhk.api import ops
@@ -424,8 +433,8 @@ def test_the_technician_is_pushed_once_the_assignment_commits(cleanup):
 	frappe.flags.nhk_mute_notifications = False
 	try:
 		_assign(order)
-		queued = [getattr(f, "func", f).__name__ for f in frappe.db.after_commit._functions]
-		assert "_notify" in queued, queued
+		queued = _queued_pushes()
+		assert "assigned" in queued, queued
 	finally:
 		frappe.flags.nhk_mute_notifications = True
 		_unchanged(order)  # the rollback drops the queued push with it
@@ -777,7 +786,7 @@ def test_reassigning_hands_the_visit_over_unanswered_and_pushes_the_new_technici
 	frappe.flags.nhk_mute_notifications = False
 	try:
 		result = _office(ops.reassign_visit, visit, OTHER)
-		queued = [getattr(f, "func", f).__name__ for f in frappe.db.after_commit._functions]
+		queued = _queued_pushes()
 	finally:
 		# Clear the push before anything commits: OTHER is a real person.
 		frappe.db.after_commit.reset()
@@ -786,7 +795,7 @@ def test_reassigning_hands_the_visit_over_unanswered_and_pushes_the_new_technici
 
 	assert result["moved"] is True and result["technician_response"] == "Pending", result
 	assert frappe.db.get_value("Technician Visit Entry", visit, ["technician_id", "rejection_reason"]) == (OTHER, None)
-	assert "_notify" in queued, queued
+	assert "assigned" in queued, queued
 	assert _row(_office(ops.open_visits, "rejected")["rows"], visit) is None
 
 

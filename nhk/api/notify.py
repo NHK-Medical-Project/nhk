@@ -1,5 +1,25 @@
-"""Push a technician's phone when a visit is assigned to them, and tell the
-office when the technician answers.
+"""Push a phone about something that is now its user's to act on, and tell the
+office when a technician answers a visit.
+
+**The push.** One sender for every alert, each with an `event` in its data that
+the app routes a tap by (V3 ticket 15; spec: Notifications). Every alert goes
+to each enabled device on the recipient's NHK User (`nhk.api.devices`), is
+queued only after the transaction commits, never fails what caused it, and is
+muted by `frappe.flags.nhk_mute_notifications` (the test harness):
+
+* `assigned` -- a visit is now a technician's (below; unchanged since V2).
+* `order_from_form` -- a new Sales Order came in through a Sales Person's form
+  link: to that Sales Person (`nhk.api.order_form.submit`).
+* `request_completed` -- a Request was completed: to the Sales Person who raised
+  it (`nhk.overrides.task`, so the desk's own status change counts too).
+* `task_assigned` -- a Task was assigned to a Sales Person: to them
+  (`nhk.api.request_queue.assign_to_sales_person`).
+* `urgent_request` -- a Request of a type with the Urgent check was raised: to
+  every enabled NHK Admin with a device (`nhk.overrides.task`).
+
+No one is alerted about what they did themselves: an office Sales Person who
+completes their own Request, or raises an urgent one, is not told. There are no
+other alerts (spec story 71).
 
 **To the technician.** Hooked on Technician Visit Entry `on_update`, which
 runs on insert as well: a visit with no previous version is a new assignment,
@@ -25,10 +45,12 @@ pop-up (`nhk/public/js/nhk_desk.js`). Alert-type notifications never email.
 
 import functools
 import re
+from collections.abc import Callable
+from typing import NamedTuple
 
 import frappe
 from frappe import _
-from frappe.utils import cstr, format_date, format_datetime, strip_html
+from frappe.utils import cstr, format_date, format_datetime, get_fullname, strip_html
 
 from nhk.api import addresses
 from nhk.api.devices import tokens_for
@@ -39,6 +61,18 @@ OFFICE_EVENT = "nhk_visit_response"
 
 #: Long text is cut here: a notification shows about two lines of each.
 ADDRESS_LIMIT = 120
+
+VISIT = "Technician Visit Entry"
+SALES_ORDER = "Sales Order"
+TASK = "Task"
+
+#: The `event` of each alert, as the app routes a tap by it (`push_notification_controller.dart`).
+ASSIGNED = "assigned"
+ORDER_FROM_FORM = "order_from_form"
+REQUEST_COMPLETED = "request_completed"
+TASK_ASSIGNED = "task_assigned"
+URGENT_REQUEST = "urgent_request"
+
 
 
 # ---------------------------------------------------------------------------
@@ -59,7 +93,7 @@ def on_visit_update(doc, method=None):
 	if doc.status not in OPEN_STATUSES or doc.technician_response == RESPONSE_REJECTED:
 		return
 
-	frappe.db.after_commit.add(functools.partial(_notify, doc.name, doc.technician_user_id))
+	frappe.db.after_commit.add(functools.partial(_deliver, ASSIGNED, doc.name, (doc.technician_user_id,)))
 
 
 def assignment_message(visit_name):
@@ -136,23 +170,204 @@ def _one_line(text):
 	return text if len(text) <= ADDRESS_LIMIT else text[: ADDRESS_LIMIT - 1].rstrip() + "…"
 
 
-def _notify(visit_name, user):
-	# Runs after the assignment has committed, so a raise here would show the
-	# office an error for an assignment that did happen. Nothing gets out.
+# ---------------------------------------------------------------------------
+# to a Sales Person, and to the NHK Admins (V3 ticket 15)
+# ---------------------------------------------------------------------------
+
+
+def order_from_form(order_name, sales_person):
+	"""A new Sales Order came in through `sales_person`'s form link: alert them."""
+	from nhk.api.sales_person import login_of
+
+	_queue(ORDER_FROM_FORM, order_name, [login_of(sales_person)])
+
+
+def task_assigned(task_name, user):
+	"""Task `task_name` was just assigned to `user`, a Sales Person's login: alert them."""
+	_queue(TASK_ASSIGNED, task_name, [user], assigned_by=frappe.session.user)
+
+
+def on_task_insert(task):
+	"""A new Task (`nhk.overrides.task`): a Request of an Urgent type alerts every NHK Admin."""
+	from nhk.api.request_queue import urgent_types
+	from nhk.api.sales_person import REQUEST_TYPE_FIELD
+
+	if task.get(REQUEST_TYPE_FIELD) and task.get(REQUEST_TYPE_FIELD) in urgent_types():
+		_queue(URGENT_REQUEST, task.name, _nhk_admins())
+
+
+def on_task_update(task):
+	"""A Task saved (`nhk.overrides.task`): a Request that has just become Completed alerts the Sales
+	Person who raised it."""
+	from nhk.api.sales_person import RAISED_BY, REQUEST_TYPE_FIELD, login_of
+
+	if not task.get(REQUEST_TYPE_FIELD) or task.status != "Completed":
+		return
+	before = task.get_doc_before_save()
+	if not before or before.status == "Completed":
+		return
+	_queue(REQUEST_COMPLETED, task.name, [login_of(task.get(RAISED_BY))])
+
+
+def _nhk_admins():
+	"""Every enabled login holding NHK Admin. Those with no device are skipped when it is sent."""
+	return frappe.db.sql(
+		"""select distinct hr.parent from `tabHas Role` hr join `tabUser` u on u.name = hr.parent
+		where hr.parenttype = 'User' and hr.role = 'NHK Admin' and u.enabled = 1
+		order by hr.parent""",
+		pluck=True,
+	)
+
+
+def _queue(event, name, users, **context):
+	"""Send `event` about `name` to `users` once the transaction commits. Muted in tests; the
+	caller is left out, so nobody is alerted about what they did themselves."""
+	if frappe.flags.nhk_mute_notifications:
+		return
+	me = frappe.session.user
+	users = tuple(u for u in dict.fromkeys(users) if u and u != me)
+	if users:
+		frappe.db.after_commit.add(functools.partial(_deliver, event, name, users, **context))
+
+
+def order_from_form_message(order_name):
+	"""What a Sales Person is told about a new order from their form: who, what, and the mobile to call."""
+	order = frappe.db.get_value(
+		SALES_ORDER, order_name,
+		["name", "customer_name", "order_type", "custom_of_patient_name", "custom_of_kind", "custom_of_mobile",
+		 "custom_of_products"],
+		as_dict=True,
+	)
+	patient = order.custom_of_patient_name or order.customer_name or _("Patient not named")
+	# Each Requested line already says its kind ("Rent: Oxygen Concentrator, 7 days").
+	products = "; ".join(line.strip() for line in cstr(order.custom_of_products).splitlines() if line.strip())
+	wants = products or _(order.custom_of_kind or order.order_type)
+	title = _("New order from your form · {0}").format(patient)
+	body = "\n".join([
+		_("Patient: {0}").format(patient),
+		_("Mobile: {0}").format(order.custom_of_mobile or _("not given")),
+		_("Wants: {0}").format(_one_line(wants)),
+	])
+	return title, body, {
+		"event": ORDER_FROM_FORM,
+		"sales_order_id": order.name,
+		"customer": patient,
+		"order_type": cstr(order.order_type),
+		"title": title,
+		"body": body,
+	}
+
+
+def _task(task_name):
+	from nhk.api.sales_person import RAISED_BY, REQUEST_TYPE_FIELD, SALES_ORDER_FIELD
+
+	task = frappe.db.get_value(
+		TASK, task_name,
+		["name", "subject", "exp_end_date", "completed_by", "owner", REQUEST_TYPE_FIELD, SALES_ORDER_FIELD,
+		 RAISED_BY],
+		as_dict=True,
+	)
+	task.request_type = cstr(task[REQUEST_TYPE_FIELD])
+	task.sales_order = cstr(task[SALES_ORDER_FIELD])
+	task.raised_by = cstr(task[RAISED_BY])
+	return task
+
+
+def _order_line(sales_order):
+	"""'Sales Order: SAL-ORD-… (patient)' for a Task about an order, else nothing."""
+	if not sales_order:
+		return []
+	patient = frappe.db.get_value(SALES_ORDER, sales_order, "customer_name")
+	return [_("Sales Order: {0}").format("%s (%s)" % (sales_order, patient) if patient else sales_order)]
+
+
+def _task_data(event, task, title, body, **extra):
+	return {
+		"event": event,
+		"task_name": task.name,
+		"request_type": task.request_type,
+		"subject": cstr(task.subject),
+		"sales_order_id": task.sales_order,
+		**{k: cstr(v) for k, v in extra.items()},
+		"title": title,
+		"body": body,
+	}
+
+
+def request_completed_message(task_name):
+	"""What a Sales Person is told when Operations completes their Request."""
+	task = _task(task_name)
+	title = _("Request completed · {0}").format(_(task.request_type))
+	by = get_fullname(task.completed_by) if task.completed_by else None
+	body = "\n".join([cstr(task.subject), *([_("Completed by {0}").format(by)] if by else []),
+		*_order_line(task.sales_order)])
+	return title, body, _task_data(REQUEST_COMPLETED, task, title, body, completed_by=by or "")
+
+
+def task_assigned_message(task_name, assigned_by=None):
+	"""What a Sales Person is told when a Task is assigned to them."""
+	task = _task(task_name)
+	by = get_fullname(assigned_by) if assigned_by else None
+	title = _("New task from {0}").format(by) if by else _("New task for you")
+	due = [_("Due: {0}").format(format_date(task.exp_end_date, "dd MMM"))] if task.exp_end_date else []
+	body = "\n".join([cstr(task.subject), *due, *_order_line(task.sales_order)])
+	return title, body, _task_data(TASK_ASSIGNED, task, title, body, assigned_by=by or "")
+
+
+def urgent_request_message(task_name):
+	"""What the NHK Admins are told when an urgent Request is raised."""
+	task = _task(task_name)
+	who = task.raised_by or get_fullname(task.owner)
+	title = _("{0} from {1}").format(_(task.request_type), who)
+	body = "\n".join([cstr(task.subject), *_order_line(task.sales_order)])
+	return title, body, _task_data(URGENT_REQUEST, task, title, body, raised_by=who)
+
+
+class _Event(NamedTuple):
+	"""What the sender knows about one event."""
+
+	#: The doctype of the record it is about (the FCM log's reference).
+	doctype: str
+	#: Makes (title, body, data) from the record's name and the context `_queue` was given.
+	message: Callable
+	#: Error Log titles when making or queueing it fails, and when Firebase refuses it.
+	failed: str = "Push notification failed"
+	push_failed: str = "Push failed"
+
+
+_EVENTS = {
+	# The visit alert keeps its V2 log titles.
+	ASSIGNED: _Event(VISIT, assignment_message, "Assignment notification failed", "Assignment push failed"),
+	ORDER_FROM_FORM: _Event(SALES_ORDER, order_from_form_message),
+	REQUEST_COMPLETED: _Event(TASK, request_completed_message),
+	TASK_ASSIGNED: _Event(TASK, task_assigned_message),
+	URGENT_REQUEST: _Event(TASK, urgent_request_message),
+}
+
+
+# ---------------------------------------------------------------------------
+# the sender
+# ---------------------------------------------------------------------------
+
+
+def _deliver(event, name, users, **context):
+	"""Send `event` about `name` to every device of each of `users`. Runs after commit, so a raise here
+	would show an error for something that did happen: nothing gets out, failures are logged."""
+	kind = _EVENTS[event]
 	try:
-		tokens = tokens_for(user)
-		if not tokens:
+		devices = [(user, token) for user in users for token in tokens_for(user)]
+		if not devices:
 			return
-		title, body, data = assignment_message(visit_name)
+		title, body, data = kind.message(name, **context)
 	except Exception:
-		frappe.log_error(title="Assignment notification failed", message=frappe.get_traceback())
+		frappe.log_error(title=kind.failed, message=frappe.get_traceback())
 		return
 
-	for token in tokens:
+	for user, token in devices:
 		try:
-			_send_one(token=token, title=title, body=body, data=data, user=user, visit_name=visit_name)
+			_send_one(token=token, title=title, body=body, data=data, user=user, doctype=kind.doctype, name=name)
 		except Exception:
-			frappe.log_error(title="Assignment notification failed", message=frappe.get_traceback())
+			frappe.log_error(title=kind.failed, message=frappe.get_traceback())
 
 
 def _send_one(**kwargs):
@@ -160,13 +375,16 @@ def _send_one(**kwargs):
 	frappe.enqueue("nhk.api.notify.push", queue="short", enqueue_after_commit=True, **kwargs)
 
 
-def push(token, title, body, data, user, visit_name):
-	"""Background job: log the push the way `fcm_360ithub` does, then send it data-only."""
+def push(token, title, body, data, user, doctype=VISIT, name=None, visit_name=None):
+	"""Background job: log the push the way `fcm_360ithub` does, then send it data-only.
+
+	`visit_name` is the V2 job's argument, for a visit push queued before V3 ticket 15 was deployed.
+	"""
 	from fcm_360ithub.fcm_functions import create_fcm_log, initialize_firebase
 	from firebase_admin import messaging
 
 	create_fcm_log(
-		title=title, body=body, doctype="Technician Visit Entry", task_id=visit_name,
+		title=title, body=body, doctype=doctype, task_id=name or visit_name,
 		user_doctype="User", user=user, notification_type="Alert", details=data,
 	)
 	initialize_firebase()
@@ -174,12 +392,13 @@ def push(token, title, body, data, user, visit_name):
 		messaging.send(messaging.Message(
 			token=token,
 			data={k: cstr(v) for k, v in data.items()},
-			# High priority so Android wakes the app to draw it with its buttons;
-			# a day's life, after which a job offer is stale.
+			# High priority so Android wakes the app to draw it; a day's life,
+			# after which a job offer is stale.
 			android=messaging.AndroidConfig(priority="high", ttl=86400),
 		))
 	except Exception:
-		frappe.log_error(title="Assignment push failed", message=frappe.get_traceback())
+		kind = _EVENTS.get(data.get("event"), _EVENTS[ASSIGNED])
+		frappe.log_error(title=kind.push_failed, message=frappe.get_traceback())
 
 
 # ---------------------------------------------------------------------------

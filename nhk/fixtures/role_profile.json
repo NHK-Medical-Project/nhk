@@ -1,0 +1,18 @@
+[
+ {
+  "custom_nhk_roles": 1,
+  "docstatus": 0,
+  "doctype": "Role Profile",
+  "modified": "2026-12-08 16:00:00.000000",
+  "name": "NHK Sales",
+  "role_profile": "NHK Sales",
+  "roles": [
+   {
+    "parent": "NHK Sales",
+    "parentfield": "roles",
+    "parenttype": "Role Profile",
+    "role": "NHK Sales Person"
+   }
+  ]
+ }
+]

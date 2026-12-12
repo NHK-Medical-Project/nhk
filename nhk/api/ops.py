@@ -24,7 +24,9 @@ from frappe import _
 from frappe.utils import add_days, cint, flt, getdate
 from frappe.utils import today as _today  # `today` is the Today board's endpoint
 
+from nhk.api import request_queue
 from nhk.api.guards import OPEN_STATUSES, RESPONSE_PENDING, NotATechnician, current_technician
+from nhk.api.sales_person import sales_person_of
 
 #: The role that opens the Office tab.
 OFFICE_ROLE = "NHK Admin"
@@ -54,12 +56,13 @@ def require_office() -> None:
 
 @frappe.whitelist()
 def whoami():
-	"""Which halves of the app the caller gets: technician, office, or both.
+	"""Which parts of the app the caller gets: technician, office, sales person, or a mix.
 
 	Never throws for a signed-in user, so the app can call it right after login
 	and build its tabs from the answer. A login linked to no Technician Details
 	record, or to more than one, is not a technician here, as `current_technician`
-	decides.
+	decides; a login that is not exactly one enabled Sales Person is not a sales
+	person, as `nhk.api.sales_person` decides. Neither is decided by role.
 	"""
 	try:
 		technician_id = current_technician()
@@ -69,10 +72,13 @@ def whoami():
 		# back in `_server_messages` and the app shows it as an error.
 		frappe.clear_messages()
 
+	sales_person = sales_person_of()
 	return {
 		"is_technician": bool(technician_id),
 		"is_office": is_office(),
 		"technician_id": technician_id,
+		"is_sales_person": bool(sales_person),
+		"sales_person": sales_person,
 	}
 
 
@@ -999,3 +1005,106 @@ def _arrived(visit_names):
 	return set(frappe.get_all("Technician Check In", filters={
 		"kind": "Visit", "closed_at": ("is", "not set"), "visit_entry": ("in", visit_names)},
 		pluck="visit_entry"))
+
+
+# ---------------------------------------------------------------------------
+# Requests: the Operations queue from the phone (V3 ticket 13)
+# ---------------------------------------------------------------------------
+# Spec stories 59-60: an admin works the queue in the evening from the Office
+# tab, and the phone and the desk stay one queue. So each endpoint is the Office
+# gate in front of `nhk.api.request_queue`, the functions the desk's buttons
+# call: the same rows, the same first-taker rule, the same refusals.
+
+@frappe.whitelist()
+def requests():
+	"""Every open Request, oldest first, as the desk's queue lists it: who raised it, who took it, `urgent`
+	for a Request of an Urgent type (`request_queue.urgent_types`), `sales_order_submitted` (only a submitted
+	order opens in `sales_order`) and `sales_order_state` (Draft, Submitted or Cancelled), and the caller's
+	`actions` (`take`, `complete`)."""
+	require_office()
+	return request_queue.queue()
+
+
+@frappe.whitelist(methods=["POST"])
+def take_request(name):
+	"""Take a Request (`nhk.api.request_queue.take`): Working, and assigned to the caller. Refused while
+	someone else holds it. Returns the Request as `requests` lists it."""
+	require_office()
+	return request_queue.take(name)
+
+
+@frappe.whitelist(methods=["POST"])
+def complete_request(name):
+	"""Complete a Request (`nhk.api.request_queue.complete`). Only its taker may complete a taken one; an
+	untaken one is completed at once. Returns the Request as `requests` lists it."""
+	require_office()
+	return request_queue.complete(name)
+
+
+# ---------------------------------------------------------------------------
+# The Office home's cards, its drafts, and every Sales Person's revenue (V3 ticket 14)
+# ---------------------------------------------------------------------------
+# Spec stories 61-63: four cards on top of the Office tab, each opening the list
+# behind it, and every Sales Person's month with the desk report's numbers.
+
+@frappe.whitelist()
+def home_cards():
+	"""The four cards on the Office home, each the length of the list it opens.
+
+	* `requests` -- `open` and `urgent` (Requests of an Urgent type) in the queue `requests` lists.
+	* `pickups_to_assign` -- the Pickups "To Assign" tab: rentals Ready for Pickup with no pickup out, or
+	  whose technician rejected it (`pickups`).
+	* `drafts` -- the draft Sales Orders `draft_orders` lists.
+	* `revenue` -- this month's total across every Sales Person, as `revenue` gives it, with its `month`.
+	"""
+	require_office()
+
+	queue = request_queue.queue()
+	this_month = revenue()
+	return {
+		"requests": {"open": len(queue), "urgent": len([r for r in queue if r["urgent"]])},
+		"pickups_to_assign": pickups(group="To Assign", limit=1)["counts"]["To Assign"],
+		"drafts": len(draft_orders()["rows"]),
+		"revenue": {"month": this_month["month"], **this_month["total"]},
+	}
+
+
+@frappe.whitelist()
+def draft_orders():
+	"""Every draft Sales Order (docstatus 0), newest first: the desk's Draft Orders workspace, read only.
+
+	The patient is the order form's answer when the draft came from the form, else the customer, as the
+	workspace shows it. `pcc_remarks` are the Sales Person's notes for Operations; `possible_duplicate` is
+	the form's flag that another Customer has this mobile under a different name. Drafts are submitted in
+	the desk, not from the phone.
+	"""
+	require_office()
+
+	rows = frappe.db.sql(
+		"""select so.name, so.order_type, so.status, so.transaction_date, so.creation, so.sales_person,
+			coalesce(nullif(trim(so.custom_of_patient_name), ''), nullif(trim(so.customer_name), ''), so.customer)
+				as patient_name,
+			so.custom_pcc_remarks as pcc_remarks, so.custom_possible_duplicate as possible_duplicate
+		from `tabSales Order` so where so.docstatus = 0
+		order by so.creation desc, so.name desc""",
+		as_dict=True,
+	)
+	for row in rows:
+		row["possible_duplicate"] = bool(cint(row.possible_duplicate))
+		row["pcc_remarks"] = (row.pcc_remarks or "").strip() or None
+	return {"rows": rows}
+
+
+@frappe.whitelist()
+def revenue(month=None):
+	"""Every Sales Person's revenue for `month` (`YYYY-MM`, this month by default): the Sales Person Doctor
+	Monthly report's own rows (`nhk.api.revenue.office_rows`), highest total first, "No Sales Person"
+	last, and their `total`. Each row and the total have the six kinds with counts and amounts, then
+	the total count and amount, paid and unpaid. No commission."""
+	require_office()
+
+	from nhk.api.revenue import month_key, office_rows, parse_month
+
+	year, number = parse_month(month)
+	rows, total = office_rows(year, number)
+	return {"month": month_key(year, number), "rows": rows, "total": total}
