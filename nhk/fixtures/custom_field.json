@@ -1,0 +1,19 @@
+[
+ {
+  "allow_on_submit": 1,
+  "description": "The Sales Person's notes for Operations after their call with the patient. Written from the NHK Medical app or here; every edit is kept in the order's history.",
+  "docstatus": 0,
+  "doctype": "Custom Field",
+  "dt": "Sales Order",
+  "fieldname": "custom_pcc_remarks",
+  "fieldtype": "Small Text",
+  "insert_after": "created_by",
+  "label": "PCC Remarks",
+  "modified": "2026-12-10 10:00:00.000000",
+  "module": "nhk",
+  "name": "Sales Order-custom_pcc_remarks",
+  "no_copy": 0,
+  "print_hide": 1,
+  "translatable": 0
+ }
+]
