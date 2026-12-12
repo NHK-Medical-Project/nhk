@@ -24,7 +24,9 @@ from frappe import _
 from frappe.utils import add_days, cint, flt, getdate
 from frappe.utils import today as _today  # `today` is the Today board's endpoint
 
+from nhk.api import request_queue
 from nhk.api.guards import OPEN_STATUSES, RESPONSE_PENDING, NotATechnician, current_technician
+from nhk.api.sales_person import sales_person_of
 
 #: The role that opens the Office tab.
 OFFICE_ROLE = "NHK Admin"
@@ -54,12 +56,13 @@ def require_office() -> None:
 
 @frappe.whitelist()
 def whoami():
-	"""Which halves of the app the caller gets: technician, office, or both.
+	"""Which parts of the app the caller gets: technician, office, sales person, or a mix.
 
 	Never throws for a signed-in user, so the app can call it right after login
 	and build its tabs from the answer. A login linked to no Technician Details
 	record, or to more than one, is not a technician here, as `current_technician`
-	decides.
+	decides; a login that is not exactly one enabled Sales Person is not a sales
+	person, as `nhk.api.sales_person` decides. Neither is decided by role.
 	"""
 	try:
 		technician_id = current_technician()
@@ -69,10 +72,13 @@ def whoami():
 		# back in `_server_messages` and the app shows it as an error.
 		frappe.clear_messages()
 
+	sales_person = sales_person_of()
 	return {
 		"is_technician": bool(technician_id),
 		"is_office": is_office(),
 		"technician_id": technician_id,
+		"is_sales_person": bool(sales_person),
+		"sales_person": sales_person,
 	}
 
 
@@ -999,3 +1005,37 @@ def _arrived(visit_names):
 	return set(frappe.get_all("Technician Check In", filters={
 		"kind": "Visit", "closed_at": ("is", "not set"), "visit_entry": ("in", visit_names)},
 		pluck="visit_entry"))
+
+
+# ---------------------------------------------------------------------------
+# Requests: the Operations queue from the phone (V3 ticket 13)
+# ---------------------------------------------------------------------------
+# Spec stories 59-60: an admin works the queue in the evening from the Office
+# tab, and the phone and the desk stay one queue. So each endpoint is the Office
+# gate in front of `nhk.api.request_queue`, the functions the desk's buttons
+# call: the same rows, the same first-taker rule, the same refusals.
+
+@frappe.whitelist()
+def requests():
+	"""Every open Request, oldest first, as the desk's queue lists it: who raised it, who took it, `urgent`
+	for an Urgent call, `sales_order_submitted` (only a submitted order opens in `sales_order`) and
+	`sales_order_state` (Draft, Submitted or Cancelled), and the caller's
+	`actions` (`take`, `complete`)."""
+	require_office()
+	return request_queue.queue()
+
+
+@frappe.whitelist(methods=["POST"])
+def take_request(name):
+	"""Take a Request (`nhk.api.request_queue.take`): Working, and assigned to the caller. Refused while
+	someone else holds it. Returns the Request as `requests` lists it."""
+	require_office()
+	return request_queue.take(name)
+
+
+@frappe.whitelist(methods=["POST"])
+def complete_request(name):
+	"""Complete a Request (`nhk.api.request_queue.complete`). Only its taker may complete a taken one; an
+	untaken one is completed at once. Returns the Request as `requests` lists it."""
+	require_office()
+	return request_queue.complete(name)
