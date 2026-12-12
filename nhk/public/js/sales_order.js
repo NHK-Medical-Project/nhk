@@ -874,6 +874,7 @@ frappe.ui.form.on("Sales Order", {
 
 	refresh(frm) {
 		nhk.sales_order_visits.render(frm);
+		nhk.sales_order_tasks.render(frm);
 		if (
 			frm.doc.status === "Ready for Pickup" &&
 			frm.doc.order_type === "Rental" &&
@@ -887,3 +888,155 @@ frappe.ui.form.on("Sales Order", {
 		}
 	},
 });
+
+// Sales Order: the order's Tasks (V3 ticket 10).
+//
+// Operations works the Requests a Sales Person raised on this order here as well
+// as in the Task list's "Open Requests" queue: each Request with its status and
+// who has taken it, and Take / Complete where they apply. Other Tasks made on the
+// order are listed too; a Sales Person's private Reminders never are. "New Task"
+// opens a Task on this order, which can then be assigned to a Sales Person from
+// its form. A Pickup Request is answered with Assign Pickup Technician above, then
+// completed here by hand.
+//
+// `nhk.api.request_queue.order_tasks` returns the rows and the `actions` the
+// viewer may take; `take` and `complete` check again. Shown only to Operations.
+frappe.provide("nhk.sales_order_tasks");
+
+nhk.sales_order_tasks = {
+	SECTION_CLASS: "nhk-order-tasks",
+	OPERATIONS_ROLES: ["NHK Admin", "Sales User", "Sales Manager"],
+	ACTIONS: {
+		take: { label: "Take", primary: true },
+		complete: { label: "Complete", primary: false },
+	},
+	COLOURS: { Open: "orange", "In Progress": "blue", Complete: "green", Cancelled: "gray" },
+
+	render(frm) {
+		const $section = this.section(frm);
+		if (!$section) return;
+		if (frm.is_new() || !frappe.user.has_role(this.OPERATIONS_ROLES)) {
+			$section.addClass("hidden");
+			return;
+		}
+		// As for the visits: only the latest answer for the order still on screen draws.
+		const ticket = (this._ticket = (this._ticket || 0) + 1);
+		const docname = frm.doc.name;
+		frappe.call({
+			method: "nhk.api.request_queue.order_tasks",
+			args: { sales_order: docname },
+			callback: (r) => {
+				if (ticket !== this._ticket || frm.doc.name !== docname) return;
+				const rows = r.message || [];
+				const $body = $section.find(".nhk-order-tasks-body");
+				$body.data("rows", rows);
+				$body.html(this.card(rows));
+				$section.removeClass("hidden");
+			},
+		});
+	},
+
+	section(frm) {
+		const existing = $(frm.layout.wrapper).find(`.${this.SECTION_CLASS}`);
+		if (existing.length) return existing;
+
+		const items = frm.fields_dict.items;
+		const $anchor = items && items.$wrapper.closest(".form-section");
+		if (!$anchor || !$anchor.length) return null;
+
+		// The body is a `frappe-control`: the form hides a section with none as empty (layout.js refresh_sections).
+		const $section = $(`
+			<div class="form-section card-section ${this.SECTION_CLASS} hidden">
+				<div class="section-body"><div class="frappe-control nhk-order-tasks-body" style="width: 100%;"></div></div>
+			</div>
+		`);
+		$anchor.after($section);
+		const $body = $section.find(".nhk-order-tasks-body");
+		$body.on("click", "[data-nhk-task-action]", (e) => {
+			e.preventDefault();
+			const $btn = $(e.currentTarget);
+			this.run(frm, $btn.attr("data-nhk-task-action"), $btn.attr("data-task"));
+		});
+		return $section;
+	},
+
+	run(frm, action, task) {
+		if (action === "new") {
+			frappe.new_doc("Task", { custom_sales_order: frm.doc.name });
+			return;
+		}
+		if (action === "queue") {
+			// The list applies its own "Open Requests" filters (task_list.js) when it sees this flag.
+			frappe.route_flags.nhk_open_requests = true;
+			frappe.set_route("List", "Task");
+			return;
+		}
+		if (!this.ACTIONS[action]) return;
+		frappe.call({
+			method: `nhk.api.request_queue.${action}`,
+			args: { name: task },
+			freeze: true,
+			// Redrawn either way: a refusal (someone else took it first) then shows who has it.
+			always: () => this.render(frm),
+		});
+	},
+
+	card(rows) {
+		nhk.sales_order_visits.ensure_styles();
+		const esc = frappe.utils.escape_html;
+		const head = `
+			<div class="nhk-visits-head">
+				<div class="nhk-visits-head-title">
+					<i class="fa fa-tasks text-muted"></i><span>${__("Tasks")}</span>
+				</div>
+				<div>
+					<button class="btn btn-xs btn-default" data-nhk-task-action="queue">${__("Open Requests")}</button>
+					<button class="btn btn-xs btn-default" data-nhk-task-action="new">${__("New Task")}</button>
+				</div>
+			</div>`;
+		if (!rows.length) {
+			return `<div class="nhk-visits-card">${head}
+				<div style="padding: 16px; text-align: center;" class="text-muted">
+					${__("No Requests or Tasks on this order.")}
+				</div></div>`;
+		}
+		const body = rows
+			.map((r) => {
+				const buttons = (r.actions || [])
+					.map((a) => {
+						const spec = this.ACTIONS[a];
+						if (!spec) return "";
+						return `<button class="btn btn-xs ${spec.primary ? "btn-primary" : "btn-default"}"
+							data-nhk-task-action="${a}" data-task="${esc(r.name)}">${__(spec.label)}</button>`;
+					})
+					.join(" ");
+				// A Request is taken by Operations; any other Task is assigned, often to a Sales Person.
+				const who = r.taken_by_name
+					? r.request_type
+						? __("Taken by {0}", [esc(r.taken_by_name)])
+						: __("Assigned to {0}", [esc(r.taken_by_name)])
+					: (r.actions || []).includes("take")
+					? `<span class="text-muted">${__("Not taken")}</span>`
+					: "";
+				return `<tr>
+					<td><a href="/app/task/${encodeURIComponent(r.name)}">${esc(r.name)}</a></td>
+					<td>${esc(r.request_type || __("Task"))}</td>
+					<td>${esc(r.subject || "")}${r.notes ? `<div class="text-muted small">${esc(r.notes)}</div>` : ""}</td>
+					<td>${nhk.sales_order_visits.indicator(r.status, this.COLOURS[r.status] || "gray")}</td>
+					<td>${r.expected_date ? esc(frappe.datetime.str_to_user(r.expected_date)) : ""}</td>
+					<td>${esc(r.raised_by || "")}</td>
+					<td>${who}</td>
+					<td style="white-space: nowrap;">${buttons}</td>
+				</tr>`;
+			})
+			.join("");
+		return `<div class="nhk-visits-card">${head}
+			<table class="nhk-visits-table">
+				<thead><tr>
+					<th>${__("Task")}</th><th>${__("Type")}</th><th>${__("Subject")}</th><th>${__("Status")}</th>
+					<th>${__("Expected")}</th><th>${__("Raised by")}</th><th>${__("Taken by")}</th><th></th>
+				</tr></thead>
+				<tbody>${body}</tbody>
+			</table></div>`;
+	},
+};
