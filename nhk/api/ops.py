@@ -27,6 +27,7 @@ from frappe.utils import today as _today  # `today` is the Today board's endpoin
 from nhk.api import request_queue
 from nhk.api.guards import OPEN_STATUSES, RESPONSE_PENDING, NotATechnician, current_technician
 from nhk.api.sales_person import sales_person_of
+from nhk.api.visits import TECHNICIAN_MOBILE_SQL
 
 #: The role that opens the Office tab.
 OFFICE_ROLE = "NHK Admin"
@@ -406,11 +407,13 @@ def _add_list_details(rows):
 
 	open_visits = {}
 	for visit in frappe.db.sql(
-		"""select name, sales_order_id, type, technician_id, technician_name, scheduled_datetime, slot,
-			ifnull(nullif(technician_response, ''), 'Pending') as technician_response
-		from `tabTechnician Visit Entry`
-		where sales_order_id in %(n)s and status in %(open)s
-		order by creation desc""",
+		f"""select v.name, v.sales_order_id, v.type, v.technician_id, v.technician_name, v.scheduled_datetime, v.slot,
+			ifnull(nullif(v.technician_response, ''), 'Pending') as technician_response,
+			{TECHNICIAN_MOBILE_SQL} as technician_mobile_no
+		from `tabTechnician Visit Entry` v
+		left join `tabTechnician Details` t on t.name = v.technician_id
+		where v.sales_order_id in %(n)s and v.status in %(open)s
+		order by v.creation desc""",
 		{"n": names, "open": OPEN_STATUSES}, as_dict=True,
 	):
 		visit["technician_name"] = (visit.technician_name or "").strip()

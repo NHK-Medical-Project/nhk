@@ -758,6 +758,99 @@ def test_a_sales_person_cannot_make_a_new_link_and_an_admin_can(cleanup):
 
 
 # --------------------------------------------------------------------------
+# the Technician on an order, and their number (V3 ticket 17)
+# --------------------------------------------------------------------------
+
+def _visit_on(cleanup, order, technician, user, type_, status="Assigned", response="Accepted", minutes_ago=0):
+	"""A visit on `order` by `technician`, created `minutes_ago`, so the newest-first order is certain."""
+	from test_staff_api import _visit
+
+	name = _visit(cleanup, technician=technician, user=user, status=status, type_=type_, response=response,
+		sales_order=order)
+	frappe.db.set_value("Technician Visit Entry", name, "creation",
+		frappe.utils.add_to_date(frappe.utils.now_datetime(), minutes=-minutes_ago), update_modified=False)
+	return name
+
+
+def _expected_visit(technician_id, type_, status):
+	"""What the API should say about a visit by `technician_id`, read from the Technician's own record."""
+	name, mobile = frappe.db.get_value("Technician Details", technician_id, ["name1", "mobile_number"])
+	assert mobile, "the fixture technician %s has no mobile number" % technician_id
+	return {"type": type_, "status": status, "technician_name": name.strip(), "technician_mobile_no": mobile}
+
+
+def test_my_orders_and_the_details_name_each_visits_technician_and_number_done_visits_included(cleanup):
+	from test_staff_api import OTHER_TECH, OTHER_USER, PILOT_TECH, PILOT_USER
+
+	from nhk.api import sales_person
+
+	mine = _sales_users(1)[0]
+	name = _order_in(cleanup, mine, "Active")
+	# Delivered an hour ago, the Pickup given out since, a Service visit the technician handed back and a
+	# Replacement called off (closed unpaid, as `nhk.api.replacement.cancel_replacement` leaves it).
+	_visit_on(cleanup, name, PILOT_TECH, PILOT_USER, "Delivery", status="Delivered", minutes_ago=60)
+	_visit_on(cleanup, name, OTHER_TECH, OTHER_USER, "Pickup", response="Pending", minutes_ago=30)
+	_visit_on(cleanup, name, OTHER_TECH, OTHER_USER, "Service", response="Rejected", minutes_ago=10)
+	_visit_on(cleanup, name, PILOT_TECH, PILOT_USER, "Replacement", status="Closed", minutes_ago=5)
+
+	expected = [_expected_visit(OTHER_TECH, "Pickup", "Assigned"), _expected_visit(PILOT_TECH, "Delivery", "Delivered")]
+	row = next(r for r in _as(mine, sales_person.orders, search=name)["rows"] if r["name"] == name)
+	assert row["visits"] == expected, row["visits"]
+	assert _as(mine, sales_person.order, name)["visits"] == expected
+
+
+def test_the_card_names_the_latest_visit_of_each_type_and_the_details_name_every_one(cleanup):
+	from test_staff_api import OTHER_TECH, OTHER_USER, PILOT_TECH, PILOT_USER
+
+	from nhk.api import sales_person
+
+	mine = _sales_users(1)[0]
+	name = _order_in(cleanup, mine, "Active")
+	_visit_on(cleanup, name, PILOT_TECH, PILOT_USER, "Service", status="Service Done", minutes_ago=60)
+	_visit_on(cleanup, name, OTHER_TECH, OTHER_USER, "Service", minutes_ago=5)
+
+	row = next(r for r in _as(mine, sales_person.orders, search=name)["rows"] if r["name"] == name)
+	assert row["visits"] == [_expected_visit(OTHER_TECH, "Service", "Assigned")], row["visits"]
+	assert _as(mine, sales_person.order, name)["visits"] == [
+		_expected_visit(OTHER_TECH, "Service", "Assigned"), _expected_visit(PILOT_TECH, "Service", "Service Done")]
+
+
+def test_the_number_is_the_technicians_own_when_the_visit_kept_none(cleanup):
+	from test_staff_api import PILOT_TECH, PILOT_USER
+
+	from nhk.api import sales_person
+
+	mine = _sales_users(1)[0]
+	name = _order_in(cleanup, mine, "Ready for Delivery")
+	visit = _visit_on(cleanup, name, PILOT_TECH, PILOT_USER, "Delivery")
+	frappe.db.set_value("Technician Visit Entry", visit, "technician_mobile_no", "", update_modified=False)
+
+	assert _as(mine, sales_person.order, name)["visits"] == [_expected_visit(PILOT_TECH, "Delivery", "Assigned")]
+
+
+def test_an_order_with_no_technician_yet_has_no_visits_and_another_sales_person_gets_none(cleanup):
+	from test_staff_api import PILOT_TECH, PILOT_USER
+
+	from nhk.api import sales_person
+
+	mine, theirs = _sales_users(2)
+	empty = _order_in(cleanup, mine, "Approved")
+	assert _as(mine, sales_person.order, empty)["visits"] == []
+	row = next(r for r in _as(mine, sales_person.orders, search=empty)["rows"] if r["name"] == empty)
+	assert row["visits"] == [], row
+
+	name = _order_in(cleanup, mine, "DISPATCHED")
+	_visit_on(cleanup, name, PILOT_TECH, PILOT_USER, "Delivery")
+	assert name not in [r["name"] for r in _all_rows(theirs, search=name)[0]]
+	try:
+		_as(theirs, sales_person.order, name)
+	except frappe.PermissionError:
+		pass
+	else:
+		raise AssertionError("another sales person read the technician on %s" % name)
+
+
+# --------------------------------------------------------------------------
 # push devices
 # --------------------------------------------------------------------------
 

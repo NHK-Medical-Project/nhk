@@ -55,6 +55,12 @@ COMPLETION_STATUS = {
 WORK_DONE_STATUSES = ("Installation Done", "Service Done")
 
 
+#: The number to call a visit's Technician on, as SQL over `tabTechnician Visit Entry` v left-joined to
+#: `tabTechnician Details` t on `t.name = v.technician_id`: the Technician's own record, which the office keeps
+#: current, else the visit's copy taken when it was given out; null when neither has one (V3 ticket 17).
+TECHNICIAN_MOBILE_SQL = """nullif(coalesce(nullif(trim(t.mobile_number), ''), trim(v.technician_mobile_no)), '')"""
+
+
 #: What the Sales Order's Technician Visits section shows for each visit. The
 #: technician's side -- their answer, arrival and attachments -- is the point:
 #: it is what the office used to open the visit to find out.

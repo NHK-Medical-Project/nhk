@@ -263,6 +263,21 @@ def test_a_row_says_who_has_the_open_visit_and_whether_they_answered(cleanup):
 	assert "payment_status" not in row
 
 
+def test_a_rows_open_visit_carries_the_technicians_number(cleanup):
+	"""The office taps it to call the technician from the list (V3 ticket 17)."""
+	from test_staff_api import _visit
+
+	order = frappe.db.get_value("Sales Order", {"docstatus": 1, "status": "Active"}, "name")
+	visit = _visit(cleanup, response="Pending", sales_order=order)
+	technician = frappe.db.get_value("Technician Visit Entry", visit, "technician_id")
+	frappe.db.set_value("Technician Visit Entry", visit, "technician_mobile_no", "", update_modified=False)
+
+	row = next(r for r in _list(search=order)["rows"] if r["name"] == order)
+	mine = next(v for v in row["open_visits"] if v["name"] == visit)
+	expected = frappe.db.get_value("Technician Details", technician, "mobile_number")
+	assert expected and mine["technician_mobile_no"] == expected, mine
+
+
 def test_an_expired_cursor_says_so(cleanup):
 	try:
 		_list(cursor="not a cursor")

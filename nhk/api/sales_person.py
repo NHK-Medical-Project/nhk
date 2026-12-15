@@ -26,6 +26,7 @@ from frappe.utils import cint, cstr, escape_html, flt, formatdate, getdate, toda
 
 from nhk.api.order_form import links_of
 from nhk.api.revenue import month_key, parse_month, sales_person_rows
+from nhk.api.visits import TECHNICIAN_MOBILE_SQL
 
 ORDER = "Sales Order"
 
@@ -265,8 +266,10 @@ def orders(stage=None, search=None, cursor=None, limit=DEFAULT_LIMIT, include_ca
 		{**values, "limit": limit + 1}, as_dict=True)
 	more = len(rows) > limit
 	rows = rows[:limit]
+	visits = _visits_of([r.name for r in rows], latest_of_each_type=True)
 	for row in rows:
 		row["stage"] = stage_of(row.status)
+		row["visits"] = visits.get(row.name, [])
 	last = rows[-1] if rows else None
 	return {
 		"rows": rows,
@@ -278,7 +281,8 @@ def orders(stage=None, search=None, cursor=None, limit=DEFAULT_LIMIT, include_ca
 @frappe.whitelist()
 def order(name):
 	"""One of the caller's Sales Orders: what the form said, its items (no amounts), what is owed, the PCC
-	Remarks, its timeline, the Requests raised on it and the caller's own Reminders on it.
+	Remarks, who its Technicians are (`_visits_of`), its timeline, the Requests raised on it and the caller's
+	own Reminders on it.
 
 	Read-only: nothing here lets the Sales Person change the order beyond
 	`comment` and `set_pcc_remarks`, so it carries no `actions`.
@@ -302,10 +306,49 @@ def order(name):
 			for i in doc.items],
 		"pcc_remarks": doc.get(PCC_REMARKS) or "",
 		"payment": _payment(doc),
+		"visits": _visits_of([doc.name]).get(doc.name, []),
 		"timeline": _timeline(doc.name),
 		"requests": _requests({SALES_ORDER_FIELD: doc.name}),
 		"reminders": _reminders(frappe.session.user, {SALES_ORDER_FIELD: doc.name}),
 	}
+
+
+def _visits_of(orders, latest_of_each_type=False):
+	"""{order: [visit]}: who each order's Technicians are and how to call them, newest visit first (V3 ticket 17).
+
+	Every visit that has a Technician, done ones included: the Sales Person
+	calls them to troubleshoot after a delivery. Left out: a visit its
+	Technician handed back (Rejected), no longer theirs, and a Replacement
+	called off (Closed and never paid, as `nhk.api.visits` reads it), which
+	never happened. The name and number come from the Technician's own record,
+	else the visit's copy (`TECHNICIAN_MOBILE_SQL`). `latest_of_each_type`
+	keeps one visit per type, for a card in My Orders. Callers pass only orders
+	the caller may see.
+	"""
+	if not orders:
+		return {}
+	rows = frappe.db.sql(
+		f"""
+		select v.sales_order_id, v.type, v.status,
+			trim(coalesce(nullif(trim(t.name1), ''), v.technician_name, '')) as technician_name,
+			{TECHNICIAN_MOBILE_SQL} as technician_mobile_no
+		from `tabTechnician Visit Entry` v
+		left join `tabTechnician Details` t on t.name = v.technician_id
+		where v.sales_order_id in %(orders)s and ifnull(v.technician_id, '') != ''
+			and ifnull(v.technician_response, '') != 'Rejected'
+			and not (v.type = 'Replacement' and v.status = 'Closed' and ifnull(v.payout_month, '') = '')
+		order by v.creation desc, v.name desc
+		""",
+		{"orders": list(orders)},
+		as_dict=True,
+	)
+	by_order = {}
+	for row in rows:
+		visits = by_order.setdefault(row.pop("sales_order_id"), [])
+		if latest_of_each_type and any(v.type == row.type for v in visits):
+			continue
+		visits.append(row)
+	return by_order
 
 
 def _payment(doc):
