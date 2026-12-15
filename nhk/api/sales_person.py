@@ -24,7 +24,7 @@ import frappe
 from frappe import _
 from frappe.utils import cint, cstr, escape_html, flt, formatdate, getdate, today
 
-from nhk.api.order_form import SLEEP_STUDY, SLEEP_STUDY_ANSWERS, links_of
+from nhk.api.order_form import SLEEP_STUDY, SLEEP_STUDY_ANSWERS, choices, draft_from_order, links_of
 from nhk.api.revenue import kinds_of, month_key, parse_month, sales_person_rows
 from nhk.api.visits import TECHNICIAN_MOBILE_SQL
 
@@ -288,7 +288,8 @@ def order(name):
 	own Reminders on it.
 
 	Read-only: nothing here lets the Sales Person change the order beyond
-	`comment` and `set_pcc_remarks`, so it carries no `actions`.
+	`comment` and `set_pcc_remarks`, so it carries no `actions`. `new_order`
+	holds what the app's Add New Order sheet offers (`_new_order_choices`).
 	"""
 	_own_order(name)
 	doc = frappe.get_doc(ORDER, name)
@@ -313,6 +314,7 @@ def order(name):
 		"timeline": _timeline(doc.name),
 		"requests": _requests({SALES_ORDER_FIELD: doc.name}),
 		"reminders": _reminders(frappe.session.user, {SALES_ORDER_FIELD: doc.name}),
+		"new_order": _new_order_choices(),
 	}
 
 
@@ -458,6 +460,29 @@ def set_pcc_remarks(name, text):
 	if version.update_version_info(before, doc):
 		version.insert(ignore_permissions=True)
 	return {"pcc_remarks": text, "changed": True}
+
+
+@frappe.whitelist(methods=["POST"])
+def new_order_from(name, request):
+	"""Start a new draft order for the patient of one of the caller's orders, and return its name (V3 ticket 19).
+
+	The patient's details, address, phones, Referrer and PCC Remarks come from
+	order `name`; `request` (a dict or JSON) holds what is chosen fresh: `kind`
+	and its products, under the order form's keys, and `delivery_date`. See
+	`nhk.api.order_form.draft_from_order`. The draft waits for Operations in
+	Draft Orders like any form order; nothing is billed or submitted. Refused,
+	with nothing made, for an order that is not the caller's.
+	"""
+	sales_person = _own_order(name).sales_person
+	request = frappe.parse_json(request) if isinstance(request, str) else request
+	return {"name": draft_from_order(frappe.get_doc(ORDER, name), request, sales_person).name}
+
+
+def _new_order_choices():
+	"""What Add New Order offers: the order form's kinds and their products, as `new_order_from` checks them."""
+	c = choices()
+	return {key: list(c[key]) for key in ("kinds", "rent_products", "rent_durations", "purchase_products",
+		"titration_days", "tests")} | {"kind_names": c["kind_names"]}
 
 
 def _timeline(name):

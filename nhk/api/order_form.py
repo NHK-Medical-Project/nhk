@@ -233,29 +233,43 @@ def submit(token, form):
 	sales_person = form_sales_person(token)
 	answers = _read(frappe.parse_json(form) if isinstance(form, str) else form)
 	_refuse_a_repeat(sales_person, answers.mobile)
-	requested = _requested(answers)
 	customer, possible_duplicate = _customer_for(answers)
+	order = _new_draft(sales_person, customer, answers, answers.study_date or getdate(today()),
+		{POSSIBLE_DUPLICATE: possible_duplicate, "custom_from_order_form": 1})
+	order.add_comment("Comment", _("Raised from the order form of {0}.").format(sales_person))
+	_queue_copy(order.name)
+	# The Sales Person's phone, after commit (V3 ticket 15).
+	notify.order_from_form(order.name, sales_person)
+	return {"name": order.name}
 
+
+def _new_draft(sales_person, customer, answers, delivery_date, fields):
+	"""Insert the draft Sales Order that asks for `answers`' products, with every answer stored, and return it.
+
+	The one way an order request becomes a draft: the public form (`submit`) and
+	a Sales Person's new order from an existing one (`draft_from_order`, V3
+	ticket 19). `fields` are any other Sales Order values to set.
+	"""
+	requested = _requested(answers)
 	order = frappe.new_doc(ORDER)
 	order.update({
 		"customer": customer,
-		POSSIBLE_DUPLICATE: possible_duplicate,
 		"order_type": KINDS[answers.kind],
 		"transaction_date": today(),
-		"delivery_date": answers.study_date or getdate(today()),
+		"delivery_date": delivery_date,
 		"selling_price_list": PRICE_LIST,
 		"sales_person": sales_person,
-		"custom_from_order_form": 1,
+		**fields,
 		**{f"custom_of_{key}": value for key, value in _stored(answers, requested).items()},
 	})
 	for description in _placeholder_rows(order.order_type, requested):
 		order.append("items", {"item_code": PLACEHOLDER_ITEM, "qty": 1, "rate": 0, "description": description,
 			"delivery_date": order.delivery_date})
 
-	# The token is checked above; whoever fills the form holds no rights on
-	# Sales Order. The Referrer is mandatory but confidential to the form: the
-	# office links it from `custom_of_doctor` before submitting, where Frappe
-	# checks mandatory fields again.
+	# The caller has checked who asks; neither a form's guest nor a Sales Person
+	# holds rights on Sales Order. The Referrer is mandatory but confidential to
+	# the form: the office links it from `custom_of_doctor` before submitting,
+	# where Frappe checks mandatory fields again.
 	order.flags.ignore_permissions = True
 	order.flags.ignore_mandatory = True
 	order.insert()
@@ -265,11 +279,75 @@ def submit(token, form):
 	if unanswered:
 		frappe.db.set_value(ORDER, order.name, unanswered, update_modified=False)
 		order.update(unanswered)
-	order.add_comment("Comment", _("Raised from the order form of {0}.").format(sales_person))
+	return order
+
+
+# ---------------------------------------------------------------------------
+# a new order from an existing one (V3 ticket 19)
+# ---------------------------------------------------------------------------
+
+#: The answers a patient gives once and every later order of theirs keeps: who
+#: they are, where, their phones and their doctor. Not what is asked for, the
+#: dates, the delivery time or remarks, or the sleep study's own questions,
+#: which belong to one order.
+PATIENT_ANSWERS = ("patient_name", "age", "gender", "mobile", "whatsapp", "alternate_mobile", "email",
+	"delivery_address", "gps_location", "permanent_address", "doctor", "diagnosis", "height", "weight")
+
+#: The source order's own fields that go with the patient: the Referrer the
+#: office linked, the PCC Remarks, and the Customer's address and contact.
+#: Never the Technician, visits, payments, deposit, billing or renewal chain.
+CARRIED_FIELDS = ("custom_referrer", "custom_referrer_name", "custom_referrer_hospital", "custom_pcc_remarks",
+	"customer_address", "address_display", "shipping_address_name", "shipping_address", "permanent_address_link",
+	"contact_person", "contact_display", "contact_mobile", "contact_phone", "contact_email")
+
+
+def draft_from_order(source, form, sales_person):
+	"""A new draft Sales Order for `source`'s patient, asking for what `form` asks for (V3 ticket 19).
+
+	A Sales Person whose patient needs something more (a CPAP after a sleep
+	study) starts from that patient's order instead of filling the form again.
+	The Customer, the patient's answers (`PATIENT_ANSWERS`; from the order and
+	its Customer when the office keyed it in the desk) and `CARRIED_FIELDS` come
+	from `source`. `form` holds what is chosen fresh, under the form's own keys:
+	`kind` with its products (`rent`, `purchase`, `purchase_other`,
+	`titration_days`, `test`), and `delivery_date` (today if none; a sleep
+	study's date). The draft goes the form's way (`_new_draft`): placeholder
+	rows at rate 0, nothing billed or submitted, the office's copy mailed. Both
+	orders name each other in a comment. The caller checks `source` is the Sales
+	Person's; no repeat check, as they are logged in.
+	"""
+	form = frappe._dict(form if isinstance(form, dict) else {})
+	a = frappe._dict(dict.fromkeys(("titration_days", "test", "profession", "sleep_time", "wake_time",
+		"study_date", "delivery_time", "delivery_remarks")), rent=[], purchase=[], languages=[], symptoms=[])
+	a.update(_patient_of(source))
+	a.kind = _pick(form.kind, KINDS, _("Type"))
+	_read_products(form, a)
+	date = getdate(form.delivery_date) if form.delivery_date else getdate(today())
+	if date < getdate(today()):
+		frappe.throw(_("The date cannot be in the past."))
+	if a.test == SLEEP_STUDY:
+		a.study_date = date
+
+	order = _new_draft(sales_person, source.customer, a, date, {f: source.get(f) for f in CARRIED_FIELDS})
+	order.add_comment("Comment", _("New order raised by {0} from {1}.").format(sales_person, source.name))
+	source.add_comment("Comment", _("New order {0} raised from this order by {1}.").format(order.name, sales_person))
 	_queue_copy(order.name)
-	# The Sales Person's phone, after commit (V3 ticket 15).
-	notify.order_from_form(order.name, sales_person)
-	return {"name": order.name}
+	return order
+
+
+def _patient_of(source):
+	"""`PATIENT_ANSWERS` from `source`'s form answers, else from the order and its Customer."""
+	known = {
+		"patient_name": source.customer_name, "mobile": source.customer_mobile_no, "email": source.customer_email_id,
+		"delivery_address": source.delivery_address, "permanent_address": source.permanent_address,
+		"doctor": ", ".join(cstr(v).strip() for v in (source.get("custom_referrer_name"),
+			source.get("custom_referrer_hospital")) if cstr(v).strip()),
+	}
+	answers = {}
+	for key in PATIENT_ANSWERS:
+		value = source.get(f"custom_of_{key}")
+		answers[key] = value if cstr(value).strip() else (known.get(key) or "")
+	return answers
 
 
 # ---------------------------------------------------------------------------
@@ -417,29 +495,9 @@ def _read(form):
 	if not a.email:
 		frappe.throw(_("Email is required."))
 
-	if a.kind == RENT:
-		# The Google Form's grid: one row per period, at most one product in each.
-		for row in form.rent or []:
-			row = frappe._dict(row)
-			a.rent.append((_pick(row.product, RENT_PRODUCTS, _("Rental product")),
-				_pick(row.duration, RENT_DURATIONS, _("Rental period"))))
-		if not a.rent:
-			frappe.throw(_("Choose at least one product in the rental grid."))
-		if len({duration for _product, duration in a.rent}) < len(a.rent):
-			frappe.throw(_("Choose one product per rental period."))
-	elif a.kind == PURCHASE:
-		for product in form.purchase or []:
-			a.purchase.append(_pick(product, PURCHASE_PRODUCTS, _("Product")))
-		others = [_text(o, _("Other product")) for o in (form.purchase_other or []) if cstr(o).strip()]
-		a.purchase += others[:MAX_OTHER_PRODUCTS]
-		if not a.purchase:
-			frappe.throw(_("Choose at least one product to buy."))
-	elif a.kind == TITRATION:
-		a.titration_days = _pick(form.titration_days, TITRATION_DAYS, _("Number of days"))
-	elif a.kind == DIAGNOSTIC:
-		a.test = _pick(form.test, TESTS, _("Test"))
-		if not (a.height and a.weight):
-			frappe.throw(_("Height and weight are required for a diagnostic study."))
+	_read_products(form, a)
+	if a.kind == DIAGNOSTIC and not (a.height and a.weight):
+		frappe.throw(_("Height and weight are required for a diagnostic study."))
 
 	if a.test == SLEEP_STUDY:
 		# The sleep study form's own questions.
@@ -462,6 +520,32 @@ def _read(form):
 		# The patient registration form asked for it; the sleep study form did not.
 		frappe.throw(_("Diagnosis / problems faced by the patient is required."))
 	return a
+
+
+def _read_products(form, a):
+	"""Put what `form` asks for under `a.kind` in `a` (rent, purchase, titration_days, test), checked as the
+	Google Forms checked it, or a ValidationError."""
+	if a.kind == RENT:
+		# The Google Form's grid: one row per period, at most one product in each.
+		for row in form.rent or []:
+			row = frappe._dict(row)
+			a.rent.append((_pick(row.product, RENT_PRODUCTS, _("Rental product")),
+				_pick(row.duration, RENT_DURATIONS, _("Rental period"))))
+		if not a.rent:
+			frappe.throw(_("Choose at least one product in the rental grid."))
+		if len({duration for _product, duration in a.rent}) < len(a.rent):
+			frappe.throw(_("Choose one product per rental period."))
+	elif a.kind == PURCHASE:
+		for product in form.purchase or []:
+			a.purchase.append(_pick(product, PURCHASE_PRODUCTS, _("Product")))
+		others = [_text(o, _("Other product")) for o in (form.purchase_other or []) if cstr(o).strip()]
+		a.purchase += others[:MAX_OTHER_PRODUCTS]
+		if not a.purchase:
+			frappe.throw(_("Choose at least one product to buy."))
+	elif a.kind == TITRATION:
+		a.titration_days = _pick(form.titration_days, TITRATION_DAYS, _("Number of days"))
+	elif a.kind == DIAGNOSTIC:
+		a.test = _pick(form.test, TESTS, _("Test"))
 
 
 def _requested(a):

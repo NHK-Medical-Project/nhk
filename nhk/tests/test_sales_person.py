@@ -16,12 +16,12 @@ import uuid
 
 import frappe
 
-from nhk.api.order_form import TOKEN_FIELD
+from nhk.api.order_form import POSSIBLE_DUPLICATE, TOKEN_FIELD
 
 sys.path.insert(0, __file__.rsplit("/", 1)[0])
 
 # Importing it also captures the order form's mail, as its own tests do.
-from test_order_form import _as, _sales_users, _submit
+from test_order_form import _as, _mobile, _sales_users, _submit
 from test_ops import _people, office_only, technician_only
 
 SALES_PROFILE = "NHK Sales"
@@ -745,7 +745,8 @@ def test_a_sales_person_cannot_make_a_new_link_and_an_admin_can(cleanup):
 			continue
 		raise AssertionError("a Sales Person reached %s" % fn.__name__)
 	assert frappe.db.get_value("Sales Person", sp, TOKEN_FIELD) == token
-	assert not [n for n, fn, _ in _endpoints() if "new" in n or "regenerat" in n], _endpoints()
+	# No endpoint makes or replaces a link (`new_order_from` makes an order, V3 ticket 19).
+	assert not [n for n, fn, _ in _endpoints() if ("new" in n and "link" in n) or "regenerat" in n], _endpoints()
 
 	since = frappe.utils.now_datetime()
 	admin = office_only()
@@ -981,6 +982,166 @@ def test_a_sleep_studys_times_and_date_are_formatted(cleanup):
 	assert (form["sleep_time"], form["wake_time"]) == ("11:00 PM", "6:30 AM"), form
 	assert form["study_date"] == frappe.utils.formatdate(date), form
 	assert form["profession"] == "Teacher" and form["kind"] == "Diagnostic Study", form
+
+
+# --------------------------------------------------------------------------
+# a new order from an existing order (V3 ticket 19)
+# --------------------------------------------------------------------------
+
+#: What a patient said on the form that every later order of theirs keeps: who they are, where, their phones and
+#: their doctor. Not the products, the dates or the delivery time and remarks, which belong to one order.
+PATIENT_ANSWERS = ("patient_name", "age", "gender", "mobile", "whatsapp", "alternate_mobile", "email",
+	"delivery_address", "gps_location", "permanent_address", "doctor", "diagnosis", "height", "weight")
+
+
+def _new_order(cleanup, user, source, **request):
+	"""`user` starts a new order from `source`; the clean-up deletes it and both orders' comments."""
+	from nhk.api import sales_person
+
+	name = _as(user, sales_person.new_order_from, source, request)["name"]
+	cleanup.add("Sales Order", name)
+	for order in (source, name):
+		for comment in frappe.get_all("Comment", filters={"reference_doctype": "Sales Order",
+				"reference_name": order}, pluck="name"):
+			if ("Comment", comment) not in cleanup._records:
+				cleanup.add("Comment", comment)
+	return name
+
+
+def _orders_of(customer):
+	return set(frappe.get_all("Sales Order", filters={"customer": customer}, pluck="name"))
+
+
+def _comments_on(order):
+	return set(frappe.get_all("Comment", filters={"reference_doctype": "Sales Order", "reference_name": order},
+		pluck="name"))
+
+
+def test_a_new_order_from_a_sleep_study_is_a_draft_for_the_same_patient_with_only_their_details(cleanup):
+	"""The client's example (12 Dec demo): a patient who had a sleep study now needs a CPAP."""
+	from nhk.api import sales_person
+	from test_order_form import _sleep_study
+
+	mine = _sales_users(1)[0]
+	source = _submit(cleanup, mine, **_sleep_study(whatsapp=_mobile(), alternate_mobile=_mobile(),
+		gps_location="12.97,77.59", permanent_address="2 Home Road", delivery_time="Morning",
+		delivery_remarks="Ring twice"))
+	_as(mine, sales_person.set_pcc_remarks, source, "Daughter handles payments")
+	_versions_of(cleanup, source)
+	referrer = frappe.get_all("Referrer", limit=1, pluck="name")[0]
+	# What the order picked up once the office worked on it: none of it is the new order's.
+	technician = frappe.get_all("Technician Details", limit=1, pluck="name")[0]
+	worked = {"custom_referrer": referrer, "custom_technician_id_before_delivered": technician,
+		"custom_technician_mobile_no_before_delivered": "9000000001", "security_deposit": "5000",
+		"payment_status": "Paid", "status": "Active"}
+	for field, value in worked.items():
+		frappe.db.set_value("Sales Order", source, field, value, update_modified=False)
+	_submitted(cleanup, source)
+	date = frappe.utils.add_days(frappe.utils.today(), 2)
+
+	name = _new_order(cleanup, mine, source, kind="Purchase", purchase=["Auto CPAP"], delivery_date=date)
+
+	old, new = frappe.get_doc("Sales Order", source), frappe.get_doc("Sales Order", name)
+	# A draft, in the status every new Sales Order starts in on the fork, as the form's drafts.
+	assert (new.docstatus, new.status) == (0, frappe.get_meta("Sales Order").get_field("status").default), new.status
+	assert (new.customer, new.sales_person) == (old.customer, old.sales_person)
+	assert new.custom_referrer == referrer and new.get(PCC) == "Daughter handles payments"
+	for answer in PATIENT_ANSWERS:
+		assert new.get("custom_of_" + answer) == old.get("custom_of_" + answer), answer
+	# Chosen fresh: what is asked for, the order type and the dates.
+	assert (new.custom_of_kind, new.order_type, new.custom_of_products) == ("Purchase", "Sales", "Purchase: Auto CPAP")
+	assert [(i.item_code, i.rate) for i in new.items] == [("ORDER FORM REQUEST", 0)], new.items
+	assert str(new.transaction_date) == frappe.utils.today() and str(new.delivery_date) == date
+	assert not (new.custom_of_test or new.custom_of_delivery_time or new.custom_of_delivery_remarks
+		or new.custom_of_sleep_time or new.custom_of_wake_time or new.custom_of_study_date
+		or new.custom_of_profession or new.custom_of_symptoms), new.as_dict()
+	# Never copied: the technician, payments and billing, or the order's place in a renewal chain. Each is what
+	# any new order starts with.
+	fresh = frappe.new_doc("Sales Order")
+	for field in ("custom_technician_id_before_delivered", "custom_technician_mobile_no_before_delivered",
+			"security_deposit", "payment_status", "previous_order_id", "master_order_id", POSSIBLE_DUPLICATE):
+		assert new.get(field) == fresh.get(field), (field, new.get(field))
+	assert new.payment_status != "Paid"
+	assert not frappe.get_all("Technician Visit Entry", filters={"sales_order_id": name})
+	assert not new.custom_from_order_form, "the patient did not fill the form for this one"
+
+	# Operations see where it came from, on both orders; so does the Sales Person.
+	details = _as(mine, sales_person.order, name)
+	assert details["is_draft"] and details["kind"] == "Order" and details["payment"] is None, details
+	assert details["visits"] == [] and "sleep_time" not in details["form"], details
+	assert details["new_order"]["kinds"][0] == "Rent" and "Auto CPAP" in details["new_order"]["purchase_products"]
+	assert source in details["timeline"][-1]["text"], details["timeline"]
+	assert name in _as(mine, sales_person.order, source)["timeline"][-1]["text"]
+	assert name in [o.name for o in _as(mine, sales_person.my_orders, drafts_only=1)]
+
+
+def test_a_new_order_from_another_sales_persons_order_is_refused_and_makes_nothing(cleanup):
+	from nhk.api import sales_person
+
+	mine, theirs = _sales_users(2)
+	source = _submit(cleanup, mine)
+	customer = frappe.db.get_value("Sales Order", source, "customer")
+	before = _orders_of(customer), _comments_on(source)
+	for user in (theirs, office_only(), technician_only(), "Guest"):
+		try:
+			_as(user, sales_person.new_order_from, source, {"kind": "Rent",
+				"rent": [{"product": "Oxygen Concentrator", "duration": "7 days"}]})
+		except frappe.PermissionError:
+			continue
+		raise AssertionError("%s started an order from another sales person's order" % user)
+	assert (_orders_of(customer), _comments_on(source)) == before
+
+
+def test_a_new_order_must_ask_for_something_on_a_date_not_past_and_otherwise_makes_nothing(cleanup):
+	from nhk.api import sales_person
+
+	mine = _sales_users(1)[0]
+	source = _submit(cleanup, mine)
+	customer = frappe.db.get_value("Sales Order", source, "customer")
+	before = _orders_of(customer)
+	yesterday = frappe.utils.add_days(frappe.utils.today(), -1)
+	for request in ({}, {"kind": "Haircut"}, {"kind": "Purchase", "purchase": []},
+			{"kind": "Rent", "rent": [{"product": "Oxygen Concentrator", "duration": "1 year"}]},
+			{"kind": "Diagnostic Study", "test": ""},
+			{"kind": "Purchase", "purchase": ["Bipap"], "delivery_date": yesterday}):
+		try:
+			_as(mine, sales_person.new_order_from, source, request)
+		except frappe.ValidationError:
+			continue
+		raise AssertionError("made an order from %s" % request)
+	assert _orders_of(customer) == before
+
+
+def test_a_new_sleep_study_from_a_rental_takes_the_date_as_the_study_date(cleanup):
+	from nhk.api import sales_person
+
+	mine = _sales_users(1)[0]
+	source = _submit(cleanup, mine)
+	date = frappe.utils.add_days(frappe.utils.today(), 5)
+	name = _new_order(cleanup, mine, source, kind="Diagnostic Study", test="Sleep Study Test", delivery_date=date)
+
+	new = frappe.get_doc("Sales Order", name)
+	assert (new.order_type, str(new.delivery_date), str(new.custom_of_study_date)) == ("Rental", date, date)
+	assert _as(mine, sales_person.order, name)["kind"] == "Sleep Study"
+	# No date: today, as the form's own drafts.
+	name = _new_order(cleanup, mine, source, kind="Nursing / Caretaker")
+	assert str(frappe.db.get_value("Sales Order", name, "delivery_date")) == frappe.utils.today()
+
+
+def test_a_new_order_from_a_desk_order_takes_the_patient_from_the_order_and_its_customer(cleanup):
+	"""An order the office keyed in the desk has no form answers: the patient's details come from the order."""
+	mine = _sales_users(1)[0]
+	source = _submit(cleanup, mine)
+	answers = [f.fieldname for f in frappe.get_meta("Sales Order").fields
+		if f.fieldname.startswith("custom_of_") and f.fieldtype not in ("Section Break", "Column Break", "Tab Break")]
+	frappe.db.set_value("Sales Order", source, {"custom_from_order_form": 0, **dict.fromkeys(answers)},
+		update_modified=False)
+	old = frappe.get_doc("Sales Order", source)
+
+	new = frappe.get_doc("Sales Order", _new_order(cleanup, mine, source, kind="Purchase", purchase=["Bipap"]))
+	assert new.customer == old.customer
+	assert (new.custom_of_patient_name, new.custom_of_mobile) == (old.customer_name, old.customer_mobile_no)
+	assert new.custom_of_delivery_address == old.delivery_address == "1 Test Street", new.custom_of_delivery_address
 
 
 if __name__ == "__main__":
