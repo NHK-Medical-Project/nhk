@@ -105,11 +105,13 @@ def _page_rows():
 # installed from the app
 # --------------------------------------------------------------------------
 
-def test_the_app_ships_this_block_and_workspace_and_no_other(cleanup):
+def test_the_app_ships_this_block_and_workspace(cleanup):
 	fixtures = {f["dt"]: f.get("filters") for f in frappe.get_hooks("fixtures", app_name="nhk")}
 	for doctype in SHIPPED:
-		assert fixtures.get(doctype) == [["name", "in", [NAME]]], (doctype, fixtures.get(doctype))
-		assert list(_shipped(doctype)) == [NAME], (doctype, list(_shipped(doctype)))
+		# Ticket 21's Operations workspace ships beside it (`test_operations_workspace`).
+		(field, op, names), = fixtures.get(doctype)
+		assert (field, op) == ("name", "in") and NAME in names, (doctype, fixtures.get(doctype))
+		assert sorted(_shipped(doctype)) == sorted(names), (doctype, list(_shipped(doctype)))
 	workspace = _shipped("Workspace")[NAME]
 	blocks = [b["data"]["custom_block_name"] for b in json.loads(workspace["content"]) if b["type"] == "custom_block"]
 	assert blocks == [NAME], blocks

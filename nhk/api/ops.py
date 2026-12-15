@@ -108,15 +108,19 @@ _UNDELIVERED_ITEM = """exists(select 1 from `tabSales Order Item` i where i.pare
 #: The order fields the assign rules read, and nothing else does. Not sent.
 _RULE_FIELDS = ("per_billed", "per_delivered", "skip_delivery_note", "has_undelivered_item")
 
+#: Whether a Sales or Service order waits for its first technician (`_why_not_assign_technician`'s rule).
+#: Public: the desk's Operations workspace counts these as billed with no Technician (V3 ticket 21).
+FIRST_TECHNICIAN_DUE = f"""(so.status = 'Order' and (
+		(so.order_type = 'Sales' and round(ifnull(so.per_billed, 0), 2) < 100)
+		or (so.order_type = 'Service' and round(ifnull(so.per_delivered, 0), 2) < 100
+			and ifnull(so.skip_delivery_note, 0) = 0 and {_UNDELIVERED_ITEM})))"""
+
 #: Whether the order waits for the office to give out a Technician (V3 ticket 18, demo bug B3): its first
-#: technician (`_why_not_assign_technician`'s rule), or a pickup that is due (Ready for Pickup) with nobody on
+#: technician (`FIRST_TECHNICIAN_DUE`), or a pickup that is due (Ready for Pickup) with nobody on
 #: it, the Pickups board's To Assign. The list's "To assign" badge (`to_assign`) and its "To assign" pill are
 #: both this one expression, so they cannot disagree. An Active rental can have its pickup assigned
 #: (`assign_pickup`) but is not waiting on the office.
-_TO_ASSIGN = f"""((so.status = 'Order' and (
-		(so.order_type = 'Sales' and round(ifnull(so.per_billed, 0), 2) < 100)
-		or (so.order_type = 'Service' and round(ifnull(so.per_delivered, 0), 2) < 100
-			and ifnull(so.skip_delivery_note, 0) = 0 and {_UNDELIVERED_ITEM})))
+_TO_ASSIGN = f"""({FIRST_TECHNICIAN_DUE}
 	or (so.order_type = 'Rental' and so.status = '{READY_FOR_PICKUP}' and not exists(
 		select 1 from `tabTechnician Visit Entry` p where p.sales_order_id = so.name and p.type = 'Pickup'
 			and p.status = 'Assigned' and ifnull(p.technician_response, '') != 'Rejected')))"""
@@ -372,8 +376,7 @@ def _where(order_type=None, status=None, search="", since=None, until=None):
 	if search:
 		matches = ["so.name like %(like)s", "so.customer_name like %(like)s"]
 		# `%` and `_` typed into the search are text, not wildcards.
-		literal = search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-		values["like"] = "%" + literal + "%"
+		values["like"] = like_pattern(search)
 		digits = re.sub(r"\D", "", search)
 		if len(digits) >= 4:
 			# The last ten digits: a number typed with +91 still matches one
@@ -382,6 +385,18 @@ def _where(order_type=None, status=None, search="", since=None, until=None):
 			values["digits"] = "%" + digits[-10:] + "%"
 		clauses.append("(" + " or ".join(matches) + ")")
 	return " and ".join(clauses), values
+
+
+def like_pattern(text):
+	"""`%text%` for a `like`, with any `%`, `_` or backslash typed into `text` matched as text, not as wildcards."""
+	return "%" + text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+
+
+def pickups_due_scope(month=None):
+	"""The `where` and its values for the Pickups due shortcut over `month` (this month if None), without a
+	search. Public: the desk's Operations workspace counts the same orders (V3 ticket 21)."""
+	where, values, _sort, _ascending = _shortcut_scope("pickups_due", _month_bounds(month), "")
+	return where, values
 
 
 def _counts(field, filters):

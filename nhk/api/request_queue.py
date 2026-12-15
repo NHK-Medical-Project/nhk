@@ -133,6 +133,23 @@ def queue():
 
 
 @frappe.whitelist()
+def desk_tasks():
+	"""The Operations workspace's tasks column (V3 ticket 21, the client's item 5): every open Request, as
+	`queue` lists it, and every other open Task, oldest first, with what the caller may do with each. A Sales
+	Person's private Reminders are never in it.
+
+	`request_types` are the Request Types with their Urgent check, for the column's filters.
+	"""
+	assert_operations()
+	urgent = urgent_types()
+	return {
+		"rows": _rows({"status": ["in", OPEN_STATUSES]}, order_by="creation asc, name asc"),
+		"request_types": [{"name": name, "urgent": name in urgent}
+			for name in frappe.get_all(REQUEST_TYPE, order_by="name asc", pluck="name")],
+	}
+
+
+@frappe.whitelist()
 def order_tasks(sales_order):
 	"""The Tasks on one Sales Order for its Tasks section: its Requests and any other Task Operations made
 	on it, newest first, open or closed. A Sales Person's private Reminders are left out."""

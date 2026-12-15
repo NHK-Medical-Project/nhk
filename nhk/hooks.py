@@ -383,8 +383,11 @@ fixtures = [
 	# migrate: change the files instead. The files keep the records' own creation,
 	# owner and child row name, so a migrate re-inserts the same rows; a
 	# `bench export-fixtures` drops those, so re-add them after one.
-	{"dt": "Custom HTML Block", "filters": [["name", "in", ["Draft Orders"]]]},
-	{"dt": "Workspace", "filters": [["name", "in", ["Draft Orders"]]]},
+	# V3 ticket 21: the Operations workspace, with its order counters and its tasks column.
+	{"dt": "Custom HTML Block", "filters": [["name", "in", [
+		"Draft Orders", "Operations Orders", "Operations Tasks",
+	]]]},
+	{"dt": "Workspace", "filters": [["name", "in", ["Draft Orders", "Operations"]]]},
 ]
 
 
