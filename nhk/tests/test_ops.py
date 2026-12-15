@@ -611,7 +611,7 @@ def _tab_of(so):
 
 
 def test_every_rental_out_with_a_patient_is_on_exactly_one_tab(cleanup):
-	from nhk.api.ops import PICKUP_TABS
+	from nhk.api.ops import PICKUP_ORDER_STATUSES, PICKUP_TABS
 
 	seen = []
 	for tab in PICKUP_TABS:
@@ -620,7 +620,7 @@ def test_every_rental_out_with_a_patient_is_on_exactly_one_tab(cleanup):
 		assert all(r["group"] == tab for r in rows)
 		seen += [r["sales_order_id"] for r in rows]
 	expected = frappe.get_all("Sales Order", filters={
-		"docstatus": 1, "order_type": "Rental", "status": ("in", ("Active", "Ready for Pickup"))}, pluck="name")
+		"docstatus": 1, "order_type": "Rental", "status": ("in", PICKUP_ORDER_STATUSES)}, pluck="name")
 	assert sorted(seen) == sorted(expected), (len(seen), len(expected))
 
 
@@ -1025,28 +1025,16 @@ def test_three_shortcuts_each_counting_what_it_opens(cleanup):
 	for month in ("2026-09", frappe.utils.today()[:7]):
 		page = _list(month=month)
 		assert [(sh["key"], sh["period"]) for sh in page["shortcuts"]] == [
-			("to_assign", "Today"), ("pickups_due", "Month"), ("total", "Today")], page["shortcuts"]
+			("to_assign", "Month"), ("pickups_due", "Month"), ("total", "Month")], page["shortcuts"]
 		assert page["month"] == month
 		for sh in page["shortcuts"]:
 			names, _last = _all_of(month=month, shortcut=sh["key"])
 			assert len(names) == len(set(names)) == sh["count"], (month, sh, len(names))
 
 
-def test_total_and_to_assign_are_todays_orders_whatever_the_month(cleanup):
-	today = frappe.utils.today()
-	expected = frappe.get_all("Sales Order", filters={"docstatus": 1, "transaction_date": today}, pluck="name")
-	for month in ("2026-09", today[:7]):
-		total, _ = _all_of(month=month, shortcut="total")
-		assert sorted(total) == sorted(expected), (month, len(total), len(expected))
-
-		to_assign, _ = _all_of(month=month, shortcut="to_assign")
-		rows = frappe.get_all("Sales Order", filters={"name": ("in", to_assign or [""])},
-							  fields=["order_type", "status", "transaction_date"])
-		assert all(r.status == "Order" and r.order_type in ("Sales", "Service") for r in rows)
-		assert all(str(r.transaction_date) == today for r in rows)
-
-
 def test_pickups_due_soonest_first_overdue_only_this_month(cleanup):
+	from nhk.api.ops import PICKUP_ORDER_STATUSES
+
 	this_month = frappe.utils.today()[:7]
 	start = frappe.utils.getdate(this_month + "-01")
 	names, _ = _all_of(month=this_month, shortcut="pickups_due")
@@ -1054,9 +1042,9 @@ def test_pickups_due_soonest_first_overdue_only_this_month(cleanup):
 											   fields=["name", "order_type", "status", "end_date"])}
 	ends = [rows[n].end_date for n in names]
 	assert ends == sorted(ends), "not soonest first"
-	assert all(rows[n].order_type == "Rental" and rows[n].status == "Ready for Pickup" for n in names)
-	overdue = frappe.db.count("Sales Order", {"docstatus": 1, "order_type": "Rental", "status": "Ready for Pickup",
-											  "end_date": ("<", start)})
+	assert all(rows[n].order_type == "Rental" and rows[n].status in PICKUP_ORDER_STATUSES for n in names)
+	overdue = frappe.db.count("Sales Order", {"docstatus": 1, "order_type": "Rental",
+											  "status": ("in", PICKUP_ORDER_STATUSES), "end_date": ("<", start)})
 	assert sum(e < start for e in ends) == overdue, "this month should include overdue pickups"
 
 	past, _ = _all_of(month="2026-08", shortcut="pickups_due")
@@ -1079,6 +1067,117 @@ def test_a_month_must_look_like_a_month(cleanup):
 		assert "2026-10" in str(exc), exc
 	else:
 		raise AssertionError("a malformed month was accepted")
+
+
+
+# --------------------------------------------------------------------------
+# demo bug fixes before go-live (V3 ticket 18)
+# --------------------------------------------------------------------------
+
+DEMO_MONTH = "2026-12"
+
+
+def _rows_of(**kwargs):
+	rows, cursor = [], None
+	while True:
+		page = _list(cursor=cursor, limit=100, **kwargs)
+		rows += page["rows"]
+		cursor = page["next_cursor"]
+		if not cursor:
+			return rows, page
+
+
+def test_every_pill_counts_the_month_shown_and_no_other(cleanup):
+	from frappe.utils import add_days, get_last_day, getdate
+
+	for month in ("2026-11", DEMO_MONTH):
+		page = _list(month=month)
+		assert [(sh["key"], sh["period"]) for sh in page["shortcuts"]] == [
+			("to_assign", "Month"), ("pickups_due", "Month"), ("total", "Month")], page["shortcuts"]
+		start = getdate(month + "-01")
+		end = add_days(get_last_day(start), 1)
+		in_month = frappe.db.count("Sales Order", {"docstatus": 1, "transaction_date": ("between", (start, add_days(end, -1)))})
+		total = next(sh for sh in page["shortcuts"] if sh["key"] == "total")
+		assert total["count"] == in_month, (month, total, in_month)
+
+		names, _ = _all_of(month=month, shortcut="to_assign")
+		dates = frappe.get_all("Sales Order", filters={"name": ("in", names or [""])}, pluck="transaction_date")
+		assert all(start <= d < end for d in dates), (month, "a To assign order from another month")
+
+	# The demo's case: a 12 Dec order is in December's Total, never November's.
+	november, _ = _all_of(month="2026-11", shortcut="total")
+	assert not [n for n in november if frappe.db.get_value("Sales Order", n, "transaction_date") >= getdate("2026-12-01")]
+
+
+def test_the_to_assign_pill_lists_exactly_the_rows_with_the_to_assign_badge(cleanup):
+	rows, _ = _rows_of(month=DEMO_MONTH)
+	badged = sorted(r["name"] for r in rows if r["to_assign"])
+	pill, page = _rows_of(month=DEMO_MONTH, shortcut="to_assign")
+	assert sorted(r["name"] for r in pill) == badged, (len(pill), len(badged))
+	assert next(sh["count"] for sh in page["shortcuts"] if sh["key"] == "to_assign") == len(badged)
+	# The badge is the work waiting for a Technician: a first technician, or a pickup that is due and not out.
+	for row in rows:
+		due_pickup = row["status"] == "Ready for Pickup" and not any(
+			v["type"] == "Pickup" and v["technician_response"] != "Rejected" for v in row["open_visits"])
+		assert row["to_assign"] == ("assign_technician" in row["actions"] or due_pickup), row["name"]
+
+
+def test_a_ready_for_pickup_order_is_to_assign_and_an_active_one_is_not(cleanup):
+	so = _rental(cleanup, status="Ready for Pickup")
+	month = str(frappe.db.get_value("Sales Order", so, "transaction_date"))[:7]
+	row = next(r for r in _list(month=month, search=so)["rows"] if r["name"] == so)
+	assert row["to_assign"] is True and row["actions"] == ["assign_pickup"], row
+
+	frappe.db.set_value("Sales Order", so, "status", "Active", update_modified=False)
+	row = next(r for r in _list(month=month, search=so)["rows"] if r["name"] == so)
+	# Still assignable for pickup (B4), but nothing is waiting on the office.
+	assert row["to_assign"] is False and row["actions"] == ["assign_pickup"], row
+
+
+def test_the_filter_sheet_counts_the_month_under_any_pill(cleanup):
+	for shortcut in ("total", "to_assign", "pickups_due"):
+		page = _list(month=DEMO_MONTH, shortcut=shortcut)
+		by_type = page["counts"]["order_type"]
+		total = next(sh["count"] for sh in page["shortcuts"] if sh["key"] == "total")
+		assert sum(by_type.values()) == total, (shortcut, by_type, total)
+		assert sum(page["counts"]["status"].values()) == total, (shortcut, page["counts"]["status"])
+		assert by_type == _list(month=DEMO_MONTH)["counts"]["order_type"], shortcut
+
+
+def test_office_rows_and_the_order_carry_the_revenue_reports_kind(cleanup):
+	from nhk.api import ops
+	from nhk.nhk.report.sales_person_doctor_monthly import sales_person_doctor_monthly as report
+
+	rows, _ = _rows_of(month=DEMO_MONTH, order_type="Rental")
+	assert rows and all(r["kind"] in report.KINDS for r in rows), {r["kind"] for r in rows}
+	reported = {o.name: o.kind for o in report.orders({"month": "December", "year": 2026},
+		report.SALES_PERSON, report.ALL)}
+	assert all(r["kind"] == reported[r["name"]] for r in rows if r["name"] in reported)
+	studies = [r for r in rows if r["kind"] == report.SLEEP_STUDY]
+	assert studies, "no sleep study rental in December on this site"
+	assert _as(office_only(), ops.sales_order, studies[0]["name"])["order"]["kind"] == report.SLEEP_STUDY
+
+
+def test_a_partially_closed_rental_is_on_the_pickups_board_and_assignable(cleanup):
+	so = _rental(cleanup, status="Partially Closed")
+	tab, row = _tab_of(so)
+	assert tab == "With Patient" and row["actions"] == ["assign_pickup"], (tab, row and row["actions"])
+	month = str(frappe.db.get_value("Sales Order", so, "transaction_date"))[:7]
+	listed = next(r for r in _list(month=month, search=so)["rows"] if r["name"] == so)
+	assert listed["actions"] == ["assign_pickup"], listed
+
+
+def test_pickups_due_takes_every_rental_out_with_a_patient(cleanup):
+	from nhk.api import ops
+
+	so = _rental(cleanup, status="Active")
+	end = frappe.utils.add_days(frappe.utils.today(), 2)
+	cleanup.restore("Sales Order", so, "end_date")
+	frappe.db.set_value("Sales Order", so, "end_date", end, update_modified=False)
+	names, _ = _all_of(month=frappe.utils.today()[:7], shortcut="pickups_due")
+	assert so in names, "an Active rental ending this month is not in Pickups due"
+	statuses = set(frappe.get_all("Sales Order", filters={"name": ("in", names)}, pluck="status"))
+	assert statuses <= set(ops.PICKUP_ORDER_STATUSES), statuses
 
 
 if __name__ == "__main__":

@@ -9,6 +9,7 @@ Logins made here are made the way the office makes them, through NHK User, and
 everything they create is deleted afterwards.
 """
 
+import contextlib
 import inspect
 import sys
 import uuid
@@ -867,6 +868,119 @@ def test_a_sales_person_login_registers_its_phone(cleanup):
 	assert frappe.db.get_value("NHK User Device", result["name"], "parent") == devices.nhk_user_of(user)
 	assert token in devices.tokens_for(user)
 	assert _as(user, devices.unregister_device, token)["removed"] is True
+
+
+
+# --------------------------------------------------------------------------
+# demo bug fixes before go-live (V3 ticket 18)
+# --------------------------------------------------------------------------
+
+@contextlib.contextmanager
+def _request_to(base_url, forwarded_proto=None):
+	"""A request reaching this site at `base_url`, as nginx hands it on: the Host header kept, the scheme in
+	X-Forwarded-Proto. The site's real config stays as it is (no host_name; webserver_port 8000, no
+	supervisor flag on office1), which is what made `get_url` add the bench port."""
+	from werkzeug.test import EnvironBuilder
+	from werkzeug.wrappers import Request
+
+	headers = {"X-Forwarded-Proto": forwarded_proto} if forwarded_proto else {}
+	before = getattr(frappe.local, "request", None)
+	frappe.local.request = Request(EnvironBuilder(base_url=base_url, headers=headers).get_environ())
+	try:
+		yield
+	finally:
+		frappe.local.request = before
+
+
+def test_form_links_on_live_are_the_public_https_address_without_the_bench_port(cleanup):
+	from nhk.api import sales_person
+
+	assert not (frappe.conf.host_name or frappe.conf.hostname), "this test is about a site with no host_name"
+	user = _sales_users(1)[0]
+	token = frappe.db.get_value("Sales Person", sales_person.current_sales_person(user), TOKEN_FIELD)
+
+	with _request_to("http://online.nhkmedical.com", forwarded_proto="https"):
+		links = _as(user, sales_person.form_links)
+	assert links == {
+		"order_form": "https://online.nhkmedical.com/order-form?token=" + token,
+		"sleep_study_form": "https://online.nhkmedical.com/order-form?token=%s&form=sleep-study" % token,
+	}, links
+
+	# The address the request came in on, port and all: a phone talking to a dev server gets that one.
+	with _request_to("http://localhost:8000"):
+		assert _as(user, sales_person.form_links)["order_form"] == "http://localhost:8000/order-form?token=" + token
+
+
+def test_orders_and_details_carry_the_revenue_reports_kind_and_a_sleep_study_is_not_a_rental(cleanup):
+	from nhk.api import sales_person
+	from test_order_form import _sleep_study
+
+	mine = _sales_users(1)[0]
+	study = _submit(cleanup, mine, **_sleep_study())
+	rental = _submit(cleanup, mine)
+	assert frappe.db.get_value("Sales Order", study, "order_type") == "Rental"
+
+	rows = {r["name"]: r for r in _all_rows(mine, search="Order Form Test")[0]}
+	assert (rows[study]["kind"], rows[rental]["kind"]) == ("Sleep Study", "Rental"), (rows[study], rows[rental])
+	assert _as(mine, sales_person.order, study)["kind"] == "Sleep Study"
+	assert _as(mine, sales_person.order, rental)["kind"] == "Rental"
+
+
+def test_a_submitted_orders_kind_is_the_one_its_revenue_is_counted_under(cleanup):
+	from nhk.api import sales_person
+	from nhk.nhk.report.sales_person_doctor_monthly import sales_person_doctor_monthly as report
+
+	mine = _sales_users(1)[0]
+	# Submitted by the office with a sleep study item: the report calls it a Sleep Study by its item, whatever the
+	# form said.
+	name = _order_in(cleanup, mine, "Active")
+	_submitted(cleanup, name)
+	frappe.db.set_value("Sales Order", name, {"custom_of_kind": "Rent", "custom_of_test": None}, update_modified=False)
+	for row in frappe.get_all("Sales Order Item", filters={"parent": name}, pluck="name"):
+		frappe.db.set_value("Sales Order Item", row, "item_group", report.SLEEP_STUDY_GROUP, update_modified=False)
+	assert _as(mine, sales_person.order, name)["kind"] == report.SLEEP_STUDY
+
+	# A renewal is a Renewal first, as the report counts it.
+	frappe.db.set_value("Sales Order", name, "previous_order_id", "SAL-ORD-NO-SUCH-ORDER", update_modified=False)
+	assert _as(mine, sales_person.order, name)["kind"] == report.RENEWAL
+
+
+def test_the_revenue_cards_kinds_add_up_to_its_total(cleanup):
+	from nhk.api import sales_person
+
+	for user in _sales_users(2):
+		for month in (frappe.utils.today()[:7], "2026-11"):
+			card = _as(user, sales_person.revenue, month)
+			assert sum(k["count"] for k in card["kinds"]) == card["total_count"], card
+			assert round(sum(k["amount"] for k in card["kinds"]), 2) == round(card["total_amount"], 2), card
+
+
+def test_a_rentals_details_show_no_sleep_study_answers_even_when_stored(cleanup):
+	from nhk.api import sales_person
+
+	mine = _sales_users(1)[0]
+	name = _submit(cleanup, mine)
+	# What every form order stored before ticket 18: the submission's own time in both Time fields.
+	frappe.db.set_value("Sales Order", name, {"custom_of_sleep_time": "14:42:45.961188",
+		"custom_of_wake_time": "14:42:45.961237"}, update_modified=False)
+
+	form = _as(mine, sales_person.order, name)["form"]
+	assert not {"sleep_time", "wake_time", "study_date", "profession", "languages", "symptoms"} & set(form), form
+	assert "14:42" not in str(form), form
+
+
+def test_a_sleep_studys_times_and_date_are_formatted(cleanup):
+	from nhk.api import sales_person
+	from test_order_form import _sleep_study
+
+	mine = _sales_users(1)[0]
+	date = frappe.utils.add_days(frappe.utils.today(), 3)
+	name = _submit(cleanup, mine, **_sleep_study(study_date=date))
+
+	form = _as(mine, sales_person.order, name)["form"]
+	assert (form["sleep_time"], form["wake_time"]) == ("11:00 PM", "6:30 AM"), form
+	assert form["study_date"] == frappe.utils.formatdate(date), form
+	assert form["profession"] == "Teacher" and form["kind"] == "Diagnostic Study", form
 
 
 if __name__ == "__main__":

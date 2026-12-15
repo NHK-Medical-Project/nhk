@@ -174,7 +174,7 @@ def _classified_orders(filters):
 		{"start": start, "end": end, "sales_person": filters.sales_person, "doctor": filters.doctor},
 		as_dict=True,
 	)
-	kinds = _kinds(orders)
+	kinds = order_kinds(orders)
 	for o in orders:
 		o.kind = kinds[o.name]
 		o.amount = flt(o.amount)
@@ -183,8 +183,11 @@ def _classified_orders(filters):
 	return orders
 
 
-def _kinds(orders):
-	"""Each order's kind. Renewal first, then sleep study and visit by item, then Order Type."""
+def order_kinds(orders):
+	"""Each order's kind. Renewal first, then sleep study and visit by item, then Order Type.
+
+	`orders` need `name`, `order_type` and `previous_order_id`. The app labels its orders with it too
+	(`nhk.api.revenue.kinds_of`)."""
 	names = [o.name for o in orders]
 	sleep_study, visit = set(), set()
 	if names:

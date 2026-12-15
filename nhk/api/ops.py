@@ -26,6 +26,8 @@ from frappe.utils import today as _today  # `today` is the Today board's endpoin
 
 from nhk.api import request_queue
 from nhk.api.guards import OPEN_STATUSES, RESPONSE_PENDING, NotATechnician, current_technician
+from nhk.api.pickup import ITEM_PICKUP_ORDER_STATUSES, READY_FOR_PICKUP
+from nhk.api.revenue import kinds_of
 from nhk.api.sales_person import sales_person_of
 from nhk.api.visits import TECHNICIAN_MOBILE_SQL
 
@@ -106,12 +108,25 @@ _UNDELIVERED_ITEM = """exists(select 1 from `tabSales Order Item` i where i.pare
 #: The order fields the assign rules read, and nothing else does. Not sent.
 _RULE_FIELDS = ("per_billed", "per_delivered", "skip_delivery_note", "has_undelivered_item")
 
+#: Whether the order waits for the office to give out a Technician (V3 ticket 18, demo bug B3): its first
+#: technician (`_why_not_assign_technician`'s rule), or a pickup that is due (Ready for Pickup) with nobody on
+#: it, the Pickups board's To Assign. The list's "To assign" badge (`to_assign`) and its "To assign" pill are
+#: both this one expression, so they cannot disagree. An Active rental can have its pickup assigned
+#: (`assign_pickup`) but is not waiting on the office.
+_TO_ASSIGN = f"""((so.status = 'Order' and (
+		(so.order_type = 'Sales' and round(ifnull(so.per_billed, 0), 2) < 100)
+		or (so.order_type = 'Service' and round(ifnull(so.per_delivered, 0), 2) < 100
+			and ifnull(so.skip_delivery_note, 0) = 0 and {_UNDELIVERED_ITEM})))
+	or (so.order_type = 'Rental' and so.status = '{READY_FOR_PICKUP}' and not exists(
+		select 1 from `tabTechnician Visit Entry` p where p.sales_order_id = so.name and p.type = 'Pickup'
+			and p.status = 'Assigned' and ifnull(p.technician_response, '') != 'Rejected')))"""
+
 #: What the list says about each order. `customer_mobile_no` is the mobile the
 #: desk shows and searches; it is filled on 20,403 of 20,701 submitted orders.
 _ORDER_FIELDS = f"""so.name, so.order_type, so.status, so.customer, so.customer_name,
 	so.customer_mobile_no, so.transaction_date, so.delivery_date, so.end_date,
 	so.grand_total, so.per_billed, so.per_delivered, so.skip_delivery_note,
-	{_UNDELIVERED_ITEM} as has_undelivered_item"""
+	{_UNDELIVERED_ITEM} as has_undelivered_item, {_TO_ASSIGN} as to_assign"""
 
 #: `get_sales_order_details` returns the order's whole ledger. The phone shows
 #: what is owed, not every entry behind it -- as `nhk.api.staff.job` does.
@@ -135,9 +150,12 @@ def sales_orders(order_type=None, status=None, search=None, since=None, cursor=N
 	at `DEFAULT_WINDOW_DAYS` ago, echoed back as `since`.
 
 	`counts` say how many orders each Order Type and each status would show with
-	the *other* filters left as they are. `shortcuts` are the three of
-	`MONTH_SHORTCUTS` (two count today, one the month) with their counts under
-	the same search.
+	the *other* filters left as they are; under a shortcut, how many the month
+	has (the filter sheet's counts, V3 ticket 18). `shortcuts` are the three of
+	`MONTH_SHORTCUTS`, each counting the month shown, under the same search.
+
+	Each row carries its `kind` (the revenue report's: a sleep study is a Sleep
+	Study, not a Rental) and `to_assign` (`_TO_ASSIGN`).
 
 	Pages are keyed on the sort date and the name, not offsets, so an order
 	submitted while someone scrolls does not shift the rest by one.
@@ -152,7 +170,8 @@ def sales_orders(order_type=None, status=None, search=None, since=None, cursor=N
 		if not bounds:
 			bounds = _month_bounds(None)
 		where, values, sort, ascending = _shortcut_scope(shortcut, bounds, search)
-		filters = None
+		# The filter sheet still counts the month shown, whichever pill is on.
+		filters = {"order_type": None, "status": None, "search": search, "since": bounds[0], "until": bounds[1]}
 		applied_since = None
 	else:
 		if bounds:
@@ -198,25 +217,23 @@ def sales_orders(order_type=None, status=None, search=None, since=None, cursor=N
 	}
 
 
-#: The Office tab's shortcuts (2026-10-10, reworked 2026-10-16), in order:
-#: key, label, and the period it counts over -- "Today" whatever month is
-#: shown, or "Month" for the month shown:
+#: The Office tab's shortcuts (2026-10-10, reworked 2026-10-16 and in V3
+#: ticket 18), in order: key, label, and the period it counts over. Every one
+#: counts the month shown: in the 12 Dec demo, November's Total listed a
+#: 12 Dec order and To assign said 0 next to a TO ASSIGN badge (demo bug B3).
 #:
-#: * **to_assign** (Today) -- today's Sales and Service orders still in
-#:   `Order`: no technician given yet (`assign_technician`).
-#: * **pickups_due** (Month) -- rentals in `Ready for Pickup` whose `end_date`
-#:   falls in the month; for the current month, overdue ones too. Soonest end
-#:   first (`assign_pickup`). `Active` rentals ending in the month are no
-#:   longer counted (user, 2026-10-16).
-#: * **total** (Today) -- the orders taken today.
+#: * **to_assign** -- the month's orders waiting for the office to give out a
+#:   Technician (`_TO_ASSIGN`, the row's badge).
+#: * **pickups_due** -- rentals out with a patient (`PICKUP_ORDER_STATUSES`)
+#:   whose `end_date` falls in the month; for the current month, overdue ones
+#:   too. Soonest end first (`assign_pickup`). `Active` rentals count again
+#:   (V3 ticket 18, demo bug B4; they were left out on 2026-10-16).
+#: * **total** -- the month's orders.
 MONTH_SHORTCUTS = (
-	("to_assign", "To assign", "Today"),
+	("to_assign", "To assign", "Month"),
 	("pickups_due", "Pickups due", "Month"),
-	("total", "Total", "Today"),
+	("total", "Total", "Month"),
 )
-
-#: The rental status a pickup is due from.
-_PICKUP_PENDING_STATUSES = ("Ready for Pickup",)
 
 
 def _month_bounds(month):
@@ -233,16 +250,12 @@ def _month_bounds(month):
 def _shortcut_scope(key, bounds, search):
 	"""The `where`, its values, and the sort for one of `MONTH_SHORTCUTS`."""
 	start, end = bounds
-	today = getdate(_today())
 	if key == "total":
-		where, values = _where(search=search, since=today, until=add_days(today, 1))
+		where, values = _where(search=search, since=start, until=end)
 		return where, values, "transaction_date", False
 	if key == "to_assign":
-		where, values = _where(status=UNASSIGNED_ORDER_STATUS, search=search, since=today,
-							   until=add_days(today, 1))
-		where += " and so.order_type in %(assignable_types)s"
-		values["assignable_types"] = tuple(ASSIGNMENT_VISIT_TYPES)
-		return where, values, "transaction_date", False
+		where, values = _where(search=search, since=start, until=end)
+		return where + f" and {_TO_ASSIGN}", values, "transaction_date", False
 	if key == "pickups_due":
 		where, values = _where(order_type="Rental", search=search)
 		current = start <= getdate(_today()) < end
@@ -251,7 +264,7 @@ def _shortcut_scope(key, bounds, search):
 		if not current:
 			# Another month: only what fell due in it. This month: overdue too.
 			where += " and so.end_date >= %(start)s"
-		values.update(pickup_pending=_PICKUP_PENDING_STATUSES, start=start, end=end)
+		values.update(pickup_pending=PICKUP_ORDER_STATUSES, start=start, end=end)
 		return where, values, "end_date", True
 	frappe.throw(_("There is no shortcut called {0}.").format(key))
 
@@ -314,6 +327,7 @@ def sales_order(name):
 		"order": {
 			**detail,
 			**order,
+			"kind": kinds_of([name])[name],
 			"customer_name": (detail.get("customer_name") or "").strip(),
 			"payment_status": _payment_status(detail),
 			"address": where["address"],
@@ -397,6 +411,7 @@ def _add_list_details(rows):
 	if not rows:
 		return
 	names = [r.name for r in rows]
+	kinds = kinds_of(names)
 
 	items = {}
 	for parent, item_name in frappe.db.sql(
@@ -422,6 +437,8 @@ def _add_list_details(rows):
 	for row in rows:
 		row["customer_name"] = (row.customer_name or "").strip()
 		row["items"] = items.get(row.name, [])
+		row["kind"] = kinds[row.name]
+		row["to_assign"] = bool(cint(row.to_assign))
 		row["open_visits"] = open_visits.get(row.name, [])
 		row["actions"] = _order_actions(
 			row, has_open_pickup=any(v.type == "Pickup" for v in row["open_visits"]))
@@ -636,14 +653,15 @@ def _technician(technician_id):
 # Pickups: every rental still out with a patient
 # ---------------------------------------------------------------------------
 
-#: The rental statuses a pickup can be assigned from, as `assign_pickup_for_order` allows.
-PICKUP_ORDER_STATUSES = ("Active", "Ready for Pickup")
+#: The rental statuses a pickup can be assigned from: `assign_pickup_for_order`'s own, Partially Closed
+#: included (V3 ticket 18, demo bug B4: the Office offered only Active and Ready for Pickup).
+PICKUP_ORDER_STATUSES = ITEM_PICKUP_ORDER_STATUSES
 
 #: The board's tabs, most urgent first.
 #:
 #: * **To Assign** -- the order is `Ready for Pickup` and nobody has the pickup,
 #:   or the technician who had it rejected it.
-#: * **With Patient** -- `Active` with no pickup arranged. Soonest `end_date` first.
+#: * **With Patient** -- `Active` or `Partially Closed` with no pickup arranged. Soonest `end_date` first.
 #: * **Assigned** -- a technician has the pickup and has not done it yet.
 PICKUP_TABS = ("To Assign", "With Patient", "Assigned")
 
@@ -653,7 +671,7 @@ def pickups(group=None, search=None, cursor=None, limit=PAGE_SIZE):
 	"""One page of a Pickups tab, with counts for every tab.
 
 	`office.sleep_study_pickups` widened from sleep studies to every submitted
-	Rental order in `Active` or `Ready for Pickup` (368 on nhk.local,
+	Rental order out with a patient (`PICKUP_ORDER_STATUSES`; 368 Active or Ready for Pickup on nhk.local,
 	2026-10-10), so it reads them all, groups them, and pages in memory. Sleep
 	studies are marked with `is_sleep_study`, from their latest delivery.
 
@@ -691,7 +709,7 @@ def pickups(group=None, search=None, cursor=None, limit=PAGE_SIZE):
 	tabs = {tab: [] for tab in PICKUP_TABS}
 	for row in orders:
 		pickup = open_pickups.get(row.sales_order_id)
-		if row.order_status == "Active" and not pickup:
+		if row.order_status != READY_FOR_PICKUP and not pickup:
 			tab = "With Patient"
 		elif not pickup or pickup.technician_response == "Rejected":
 			tab = "To Assign"

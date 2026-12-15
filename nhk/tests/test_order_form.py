@@ -595,6 +595,15 @@ def test_no_recipients_or_no_order_sends_nothing(cleanup):
 	assert _copy_with([_sales_users(1)[0]], "SAL-ORD-NO-SUCH-ORDER") == []
 
 
+
+def test_a_request_that_is_not_a_sleep_study_stores_no_sleep_or_wake_time(cleanup):
+	"""Frappe's `new_doc` and `insert` fill every empty Time field with the time now (V3 ticket 18: the
+	submission's own time showed as Wake up time on rentals)."""
+	name = _submit(cleanup, _sales_users(1)[0])
+	stored = frappe.db.get_value("Sales Order", name, ["custom_of_sleep_time", "custom_of_wake_time"])
+	assert stored == (None, None), stored
+
+
 if __name__ == "__main__":
 	import harness
 	raise SystemExit(harness.run(sys.modules[__name__]))

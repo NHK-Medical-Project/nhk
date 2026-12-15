@@ -16,6 +16,7 @@ import frappe
 from frappe import _
 from frappe.utils import flt, getdate
 
+from nhk.api.order_form import SLEEP_STUDY
 from nhk.nhk.report.sales_person_doctor_monthly import sales_person_doctor_monthly as report
 
 #: The figures after the six kinds, in the report's column names. All but `total_count` are rupees.
@@ -51,6 +52,28 @@ def sales_person_rows(year, month, sales_person=None):
 	_columns, data = report.execute(frappe._dict(
 		month=report.MONTHS[month - 1], year=year, role=report.SALES_PERSON, sales_person=sales_person))
 	return [figures(row) for row in data if row["role_key"] == report.SALES_PERSON]
+
+
+def kinds_of(names):
+	"""{Sales Order: kind}: the kind the report counts each order's revenue under (`report.order_kinds`), for
+	the app to label orders with (V3 ticket 18, demo bug B2: a sleep study was labelled RENTAL, its Order Type).
+
+	A draft from the order form that asks for a sleep study is a Sleep Study before the office has picked its
+	item; the report counts only submitted orders, so this never disagrees with the revenue card.
+	"""
+	if not names:
+		return {}
+	orders = frappe.db.sql(
+		"""select name, order_type, previous_order_id, docstatus, custom_of_test
+		from `tabSales Order` where name in %(names)s""",
+		{"names": list(names)},
+		as_dict=True,
+	)
+	kinds = report.order_kinds(orders)
+	for o in orders:
+		if o.docstatus == 0 and o.custom_of_test == SLEEP_STUDY and kinds[o.name] in (report.ORDER, report.RENTAL):
+			kinds[o.name] = report.SLEEP_STUDY
+	return kinds
 
 
 def figures(row):

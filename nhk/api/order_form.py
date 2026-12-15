@@ -32,7 +32,8 @@ Referrer (mandatory on submit, skipped for the draft).
 a random token in `custom_order_form_token`; the office copies the link,
 `/order-form?token=<token>`, from the Sales Person form and can replace the
 token when a link leaks. No login. A Sales Person reads their own two links in
-the app (`nhk.api.sales_person.form_links`) and cannot replace them.
+the app (`nhk.api.sales_person.form_links`) and cannot replace them. A link is
+made from the address the request came in on (`_link`, V3 ticket 18).
 
 A new order alerts its Sales Person's phone once it is committed
 (`nhk.api.notify.order_from_form`, V3 ticket 15).
@@ -49,6 +50,7 @@ from frappe import _
 from frappe.email.email_body import get_email, get_message_id
 from frappe.rate_limiter import rate_limit
 from frappe.utils import add_to_date, cstr, get_url, getdate, now_datetime, today
+from frappe.utils.data import get_host_name_from_request
 
 from nhk.api import notify
 
@@ -85,6 +87,11 @@ RENT_DURATIONS = ("1 day trial", "7 days", "15 days", "30 days")
 PURCHASE_PRODUCTS = ("Auto CPAP", "Oxygen Concentrator", "Oxygen Cylinder", "Bipap", "NIV/CPAP Mask & Tubing")
 TITRATION_DAYS = ("1 Day", "2 Days", "3 Days")
 SLEEP_STUDY = "Sleep Study Test"
+#: The answers only the sleep study asks for (`_read`): the *Sleep Study* section of the order, which the desk
+#: shows only when the test is a sleep study.
+SLEEP_STUDY_ANSWERS = ("profession", "languages", "sleep_time", "wake_time", "study_date", "symptoms")
+#: The Time answers. Frappe fills an empty Time field with the time now when the order is made.
+TIME_ANSWERS = ("sleep_time", "wake_time")
 #: `?form=sleep-study` opens the form on Diagnostic Study → Sleep Study Test
 #: with only the sleep study Google Form's questions, for links sent per request.
 SLEEP_STUDY_FORM = "sleep-study"
@@ -160,7 +167,17 @@ def form_sales_person(token) -> str:
 
 
 def _link(token, form=None):
-	return get_url(f"/order-form?token={token}" + (f"&form={form}" if form else ""))
+	"""The public form link for `token`, on the address the request came in on (V3 ticket 18, demo bug B1).
+
+	Behind nginx that is the site's public address, `https://online.nhkmedical.com`: nginx passes the Host
+	and X-Forwarded-Proto on. Frappe's `get_url` would add the bench's own port to it
+	(`https://online.nhkmedical.com:8000`, a link patients cannot open) on a bench without the supervisor or
+	systemd flag, so it is used only where there is no request (a script) or when the site config names
+	its `host_name`.
+	"""
+	path = f"/order-form?token={token}" + (f"&form={form}" if form else "")
+	host = None if (frappe.conf.host_name or frappe.conf.hostname) else get_host_name_from_request()
+	return host + path if host else get_url(path)
 
 
 def links_of(sales_person) -> dict:
@@ -242,6 +259,12 @@ def submit(token, form):
 	order.flags.ignore_permissions = True
 	order.flags.ignore_mandatory = True
 	order.insert()
+	# `new_doc` and `insert` put the time now in every empty Time field: a rental showed its submission time as
+	# the patient's wake up time (V3 ticket 18, demo bug B6). An unanswered time stays empty.
+	unanswered = {f"custom_of_{key}": None for key in TIME_ANSWERS if not answers[key]}
+	if unanswered:
+		frappe.db.set_value(ORDER, order.name, unanswered, update_modified=False)
+		order.update(unanswered)
 	order.add_comment("Comment", _("Raised from the order form of {0}.").format(sales_person))
 	_queue_copy(order.name)
 	# The Sales Person's phone, after commit (V3 ticket 15).

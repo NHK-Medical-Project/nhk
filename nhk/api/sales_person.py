@@ -24,8 +24,8 @@ import frappe
 from frappe import _
 from frappe.utils import cint, cstr, escape_html, flt, formatdate, getdate, today
 
-from nhk.api.order_form import links_of
-from nhk.api.revenue import month_key, parse_month, sales_person_rows
+from nhk.api.order_form import SLEEP_STUDY, SLEEP_STUDY_ANSWERS, links_of
+from nhk.api.revenue import kinds_of, month_key, parse_month, sales_person_rows
 from nhk.api.visits import TECHNICIAN_MOBILE_SQL
 
 ORDER = "Sales Order"
@@ -235,7 +235,8 @@ def home(search=None, include_cancelled=0):
 
 @frappe.whitelist()
 def orders(stage=None, search=None, cursor=None, limit=DEFAULT_LIMIT, include_cancelled=0):
-	"""One page of the caller's Sales Orders, Draft to Completed, newest first.
+	"""One page of the caller's Sales Orders, Draft to Completed, newest first. Each row has its `kind`
+	(`kinds_of`: Order, Rental, Sleep Study, Service, Visit or Renewal), the label the app shows.
 
 	`stage` is a stage key (`STAGES`); without one every stage is listed.
 	`search` matches the Sales Order ID, the patient's name or their mobile
@@ -267,8 +268,10 @@ def orders(stage=None, search=None, cursor=None, limit=DEFAULT_LIMIT, include_ca
 	more = len(rows) > limit
 	rows = rows[:limit]
 	visits = _visits_of([r.name for r in rows], latest_of_each_type=True)
+	kinds = kinds_of([r.name for r in rows])
 	for row in rows:
 		row["stage"] = stage_of(row.status)
+		row["kind"] = kinds[row.name]
 		row["visits"] = visits.get(row.name, [])
 	last = rows[-1] if rows else None
 	return {
@@ -295,13 +298,13 @@ def order(name):
 		"customer_name": doc.customer_name,
 		"customer_mobile_no": doc.customer_mobile_no,
 		"order_type": doc.order_type,
+		"kind": kinds_of([doc.name])[doc.name],
 		"status": doc.status,
 		"is_draft": doc.docstatus == 0,
 		"is_cancelled": doc.docstatus == 2,
 		"transaction_date": doc.transaction_date,
 		"delivery_date": doc.delivery_date,
-		"form": {f.fieldname[len("custom_of_"):]: doc.get(f.fieldname) for f in doc.meta.fields
-			if f.fieldname.startswith("custom_of_") and f.fieldtype not in ("Section Break", "Column Break", "Tab Break")},
+		"form": _form_answers(doc),
 		"items": [{"item_code": i.item_code, "item_name": i.item_name, "description": i.description, "qty": i.qty}
 			for i in doc.items],
 		"pcc_remarks": doc.get(PCC_REMARKS) or "",
@@ -311,6 +314,37 @@ def order(name):
 		"requests": _requests({SALES_ORDER_FIELD: doc.name}),
 		"reminders": _reminders(frappe.session.user, {SALES_ORDER_FIELD: doc.name}),
 	}
+
+
+def _form_answers(doc):
+	"""The order form's answers by question (`custom_of_<question>`), as the order details list them.
+
+	Dates and times read as a person writes them, and the sleep study's own
+	questions (`SLEEP_STUDY_ANSWERS`) only on a sleep study, as the desk shows
+	its Sleep Study section: rentals showed the submission's own time as Wake up
+	time (V3 ticket 18, demo bug B6).
+	"""
+	sleep_study = doc.get("custom_of_test") == SLEEP_STUDY
+	answers = {}
+	for f in doc.meta.fields:
+		if not f.fieldname.startswith("custom_of_") or f.fieldtype in ("Section Break", "Column Break", "Tab Break"):
+			continue
+		question = f.fieldname[len("custom_of_"):]
+		if question in SLEEP_STUDY_ANSWERS and not sleep_study:
+			continue
+		answers[question] = _readable(doc.get(f.fieldname), f.fieldtype)
+	return answers
+
+
+def _readable(value, fieldtype):
+	"""A Time as `6:30 AM`, a Date in the site's date format; anything else as stored."""
+	if value in (None, ""):
+		return value
+	if fieldtype == "Time":
+		return frappe.utils.get_time(value).strftime("%I:%M %p").lstrip("0")
+	if fieldtype == "Date":
+		return formatdate(value)
+	return value
 
 
 def _visits_of(orders, latest_of_each_type=False):
