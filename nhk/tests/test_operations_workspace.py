@@ -163,6 +163,24 @@ def test_a_billed_sales_order_with_no_technician_is_waiting_for_one(cleanup):
 	assert _stages_of(ops, name) == {"not_delivered", "total_billed"}
 
 
+def test_billed_no_technician_counts_only_orders_dated_in_the_last_30_days(cleanup):
+	"""Owner, 2026-12-15: by the order's transaction date, the last 30 days with today included."""
+	from nhk.api import operations_desk
+
+	assert operations_desk.NO_TECHNICIAN_DAYS == 30
+	ops = _operations(cleanup)
+	user = _sales_users(1)[0]
+	first_day, day_before = _submit(cleanup, user), _submit(cleanup, user)
+	_submitted(cleanup, first_day, "Order", order_type="Sales", per_billed=0, transaction_date=add_days(today(), -29))
+	_submitted(cleanup, day_before, "Order", order_type="Sales", per_billed=0, transaction_date=add_days(today(), -30))
+
+	assert _stages_of(ops, first_day) == {"not_delivered", "no_technician", "total_billed"}
+	# Older: still billed and not delivered, but not in this counter.
+	assert _stages_of(ops, day_before) == {"not_delivered", "total_billed"}
+	counter = _counters(ops)["no_technician"]
+	assert "last 30 days" in counter["hint"], counter
+
+
 def test_a_billed_rental_waits_for_a_technician_until_its_delivery_is_given_out(cleanup):
 	ops = _operations(cleanup)
 	name = _submit(cleanup, _sales_users(1)[0])

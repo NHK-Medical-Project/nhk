@@ -15,7 +15,7 @@ from urllib.parse import quote
 
 import frappe
 from frappe import _
-from frappe.utils import cstr
+from frappe.utils import add_days, cstr, today
 
 from nhk.api import ops
 from nhk.api.renewal_cancel import CLOSED
@@ -57,6 +57,10 @@ _NO_TECHNICIAN = f"""({ops.FIRST_TECHNICIAN_DUE} or (so.order_type = 'Rental'
 	and not exists(select 1 from `tabTechnician Visit Entry` d where d.sales_order_id = so.name
 		and d.type = 'Delivery' and ifnull(d.technician_response, '') != 'Rejected')))"""
 
+#: How far back Billed, no Technician looks, by the order's transaction date (owner, 2026-12-15): the last this
+#: many days, today included. Older orders still waiting are left to the other counters and the Office tab.
+NO_TECHNICIAN_DAYS = 30
+
 #: A sleep study by its items, as the revenue report counts one (`order_kinds`): an item in the sleep study
 #: item group or under it, or the sleep study service item.
 _SLEEP_STUDY = """exists(select 1 from `tabSales Order Item` soi
@@ -64,7 +68,7 @@ _SLEEP_STUDY = """exists(select 1 from `tabSales Order Item` soi
 	where soi.parenttype = 'Sales Order' and soi.parent = so.name
 		and (soi.item_code = %(sleep_study_item)s or (ig.lft >= %(sleep_lft)s and ig.lft < %(sleep_rgt)s)))"""
 
-#: One counter: its key, label and what it holds (translated when sent), its `where` on `tabSales Order` so
+#: One counter: its key, label and what it holds (translated when sent; `{0}` in a hint is NO_TECHNICIAN_DAYS), its `where` on `tabSales Order` so
 #: (a function when it needs today's date), and its report's sort.
 Stage = namedtuple("Stage", "key label hint where sort")
 
@@ -75,8 +79,9 @@ STAGES = (
 	Stage("not_delivered", "Billed, not delivered", "Billed; the product has not reached the patient yet.",
 		"so.docstatus = 1 and so.status in %(not_delivered)s", "so.transaction_date desc"),
 	Stage("no_technician", "Billed, no Technician",
-		"Billed and waiting for a Technician: in neither Draft Orders nor NHK Technician.",
-		f"so.docstatus = 1 and {_NO_TECHNICIAN}", "so.transaction_date desc"),
+		"Billed in the last {0} days and waiting for a Technician: in neither Draft Orders nor NHK Technician.",
+		f"so.docstatus = 1 and so.transaction_date >= %(no_technician_since)s and {_NO_TECHNICIAN}",
+		"so.transaction_date desc"),
 	Stage("active", "Active", "With the patient, or the Technician's work is done.",
 		"so.docstatus = 1 and so.status in %(active)s", "so.transaction_date desc"),
 	Stage("pickups_due", "Pickups due", "Rentals due back this month or overdue.",
@@ -95,6 +100,7 @@ def _values():
 		"not_delivered": NOT_DELIVERED,
 		"active": ACTIVE,
 		"rental_before_delivery": RENTAL_BEFORE_DELIVERY,
+		"no_technician_since": add_days(today(), 1 - NO_TECHNICIAN_DAYS),
 		"finished": FINISHED,
 		"sleep_study_item": SLEEP_STUDY_SERVICE_ITEM,
 		# No such group: no order is under it.
@@ -133,7 +139,7 @@ def counters():
 	for stage in STAGES:
 		where, stage_values = _scope(stage, values)
 		count = frappe.db.sql(f"select count(*) from `tabSales Order` so where {where}", stage_values)[0][0]
-		out.append({"key": stage.key, "label": _(stage.label), "hint": _(stage.hint), "count": count,
+		out.append({"key": stage.key, "label": _(stage.label), "hint": _(stage.hint).format(NO_TECHNICIAN_DAYS), "count": count,
 			"route": route(stage.key)})
 	return out
 
