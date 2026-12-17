@@ -135,7 +135,7 @@ def assignment_message(visit_name):
 	address = _one_line(where["address"]) or _("No address on the order")
 	item = _item(visit)
 
-	title = _("New {0} job · {1}").format(_(visit.type or "Visit"), when)
+	title = _("New {0} job · {1}").format(_kind(visit.type), when)
 	body = "\n".join([
 		_("Customer: {0}").format(customer),
 		_("Address: {0}").format(address),
@@ -155,6 +155,15 @@ def assignment_message(visit_name):
 		"item": item,
 		"sales_order_id": cstr(visit.sales_order_id),
 	}
+
+
+def _kind(visit_type):
+	"""A visit type as alerts name it. NHK does not say "Delivery" (the owner, 16 Dec; V3 ticket 32): a Delivery
+	is a Technician visit, as the app calls it (`TechnicianVisit.deliveryLabel`, ticket 20). Every other type
+	keeps its name."""
+	if not visit_type:
+		return _("Visit")
+	return _("Technician") if visit_type == "Delivery" else _(visit_type)
 
 
 def _when(visit, order):
@@ -409,15 +418,16 @@ def order_submitted_message(order_name, submitted_by):
 
 
 def visit_completed_message(visit_name):
-	"""What a Sales Person is told when the technician's visit on their order is done."""
+	"""What a Sales Person is told when the technician's visit on their order is done. The same words for every
+	type: the visit's status ("Delivered", "Picked up", …) is not shown (V3 ticket 32)."""
 	visit = frappe.db.get_value(
 		VISIT, visit_name,
-		["name", "type", "status", "sales_order_id", "patient_name", "technician_name", "item_code"],
+		["name", "type", "sales_order_id", "patient_name", "technician_name", "item_code"],
 		as_dict=True,
 	)
 	patient = visit.patient_name or frappe.db.get_value(SALES_ORDER, visit.sales_order_id, "customer_name") \
 		or _("Patient not named")
-	title = _("{0} · {1}").format(_(visit.status), patient)
+	title = _("Technician visit done · {0}").format(patient)
 	body = "\n".join([
 		_("Sales Order: {0}").format(visit.sales_order_id),
 		_("Technician: {0}").format(visit.technician_name or _("not named")),
@@ -597,9 +607,10 @@ def _tell_office(visit_name, response, reason, technician_user):
 			customer = frappe.db.get_value("Sales Order", visit.sales_order_id, "customer_name")
 		customer = customer or visit.name
 		if response == RESPONSE_REJECTED:
-			subject = _("{0} rejected {1} ({2}): {3}").format(who, customer, _(visit.type), reason or _("no reason"))
+			subject = _("{0} rejected {1} ({2}): {3}").format(
+				who, customer, _kind(visit.type), reason or _("no reason"))
 		else:
-			subject = _("{0} accepted {1} ({2})").format(who, customer, _(visit.type))
+			subject = _("{0} accepted {1} ({2})").format(who, customer, _kind(visit.type))
 
 		_office_alert(to, subject, visit, response, reason)
 	except Exception:
