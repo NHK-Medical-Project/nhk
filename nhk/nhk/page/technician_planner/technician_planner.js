@@ -468,7 +468,7 @@ nhk.TechnicianPlanner = class TechnicianPlanner {
 		const list = stops.map((j, i) => `<div>${i + 1}. ${esc(j.patient_name || j.sales_order)} · ${esc(__(j.kind))}
 			· <span class="text-muted">${esc(j.stage)}</span>${j.assignable ? "" : ` · <b>${__("skipped: technician has arrived")}</b>`}</div>`).join("");
 
-		const dialog = new frappe.ui.Dialog({
+		const dialog = (this.dialog = new frappe.ui.Dialog({
 			title: __("Assign {0} jobs to one technician", [movable.length]),
 			fields: [
 				{ fieldtype: "HTML", fieldname: "jobs", options: `<div class="small" style="margin-bottom:8px">${list}</div>` +
@@ -497,7 +497,7 @@ nhk.TechnicianPlanner = class TechnicianPlanner {
 					freeze_message: __("Assigning..."),
 				}).then((r) => this.show_results(r.message.results, blocked));
 			},
-		});
+		}));
 		dialog.show();
 	}
 
