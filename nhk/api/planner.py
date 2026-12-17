@@ -299,14 +299,18 @@ CITY_WORDS = {"bangalore": "Bengaluru", "bengaluru": "Bengaluru", "banglore": "B
 			  "chennai": "Chennai", "krishnagiri": "Krishnagiri"}
 _CITY = re.compile(r"\b(%s)\b" % "|".join(CITY_WORDS), re.I)
 
+#: Words that end an address but are no locality: looked up alone they put the pin in the middle of a state.
+REGION_WORDS = {"karnataka", "tamil nadu", "tamilnadu", "andhra pradesh", "kerala", "telangana", "india"}
+
 
 def _clean(text):
 	return re.sub(r"\s+", " ", cstr(text)).strip(" ,.-")
 
 
 def candidates(info):
-	"""What to look up for one patient, best first: the address, its last two and last one parts (the
-	locality, without the PIN code), the PIN code, the city. `info`: `address`, `pincode`, `city`."""
+	"""What to look up for one patient, best first: the address; its last two parts, and its last part that is
+	not a city (the locality), never a state or country and never the PIN code; the PIN code; the city.
+	`info`: `address`, `pincode`, `city`."""
 	text = addresses.MAPS_URL.sub("", cstr(info.get("address")))
 	parts = [p for p in (_clean(p) for p in re.split(r"[\n,|]+", text)) if p]
 	bare = [p for p in (_clean(_PIN.sub("", p)) for p in parts) if p]
@@ -323,9 +327,12 @@ def candidates(info):
 	out = []
 	if parts:
 		out.append(Candidate("address", ", ".join(parts)))
-	for n in (2, 1):
-		if len(bare) > n and not (n == 1 and bare[-1].lower() in CITY_WORDS):
-			out.append(Candidate("area", ", ".join(bare[-n:])))
+	core = _without_trailing(bare, REGION_WORDS)
+	locality = _without_trailing(core, CITY_WORDS)
+	if len(core) > 2:
+		out.append(Candidate("area", ", ".join(core[-2:])))
+	if len(locality) > 1:
+		out.append(Candidate("area", locality[-1]))
 	if pin:
 		out.append(Candidate("pincode", pin))
 	if city:
@@ -339,17 +346,25 @@ def candidates(info):
 	return unique
 
 
+def _without_trailing(parts, words):
+	parts = list(parts)
+	while parts and parts[-1].lower() in words:
+		parts.pop()
+	return parts
+
+
 def cache_key(query):
 	"""The cache row's name: the query text, case and spacing aside."""
 	return hashlib.sha1(_clean(query).lower().encode()).hexdigest()
 
 
 def _cached(queries):
-	keys = {cache_key(q): q for q in queries}
+	"""The cache rows for `queries`, by `cache_key`: two spellings of one text share a row."""
+	keys = list({cache_key(q) for q in queries})
 	if not keys:
 		return {}
-	return {keys[r.name]: r for r in frappe.get_all(
-		CACHE_DOCTYPE, filters={"name": ("in", list(keys))}, fields=["name", "found", "latitude", "longitude"])}
+	return {r.name: r for r in frappe.get_all(
+		CACHE_DOCTYPE, filters={"name": ("in", keys)}, fields=["name", "found", "latitude", "longitude"])}
 
 
 def _place(jobs):
@@ -365,7 +380,7 @@ def _place(jobs):
 			job.update(lat=saved[0], lng=saved[1], precision="exact")
 			continue
 		for c in cands:
-			row = cache.get(c.query)
+			row = cache.get(cache_key(c.query))
 			if not row:
 				job["needs_lookup"] = True
 			elif row.found:
@@ -387,6 +402,9 @@ MAX_LOOKUPS_PER_RUN = 250
 
 #: How far around the office a result is preferred (degrees, about 110 km). A preference, not a limit.
 _NEAR_OFFICE = 1.0
+
+#: An answer further than this from the office is another place of the same name: kept as not found.
+MAX_KM_FROM_OFFICE = 150
 
 
 def nominatim_request(candidate):
@@ -419,9 +437,13 @@ def _look_up(candidate):
 	_url, params, _headers = nominatim_request(candidate)
 	answer = _call_nominatim(params) or []
 	best = answer[0] if answer else {}
+	office = office_location()
+	if best and office and straight_line_km(office, (flt(best.get("lat")), flt(best.get("lon")))) > MAX_KM_FROM_OFFICE:
+		best = {**best, "display_name": "%s (%s)" % (best.get("display_name") or "", _("too far from the office")),
+				"too_far": True}
 	row = frappe.get_doc({
 		"doctype": CACHE_DOCTYPE, "query_key": cache_key(candidate.query), "query": candidate.query,
-		"match_level": candidate.precision, "found": 1 if best else 0,
+		"match_level": candidate.precision, "found": 1 if best and not best.get("too_far") else 0,
 		"latitude": flt(best.get("lat")) if best else None, "longitude": flt(best.get("lon")) if best else None,
 		"display_name": best.get("display_name"), "looked_up_at": now_datetime(),
 	}).insert(ignore_permissions=True, ignore_if_duplicate=True)
@@ -444,7 +466,7 @@ def locate(jobs, max_lookups=MAX_LOOKUPS_PER_RUN, progress=None):
 		located = False
 		for precision, query in job.get("candidates") or ():
 			candidate = Candidate(precision, query)
-			row = _cached([query]).get(query)
+			row = _cached([query]).get(cache_key(query))
 			if not row:
 				if summary["lookups"] >= max_lookups:
 					summary["stopped_at_cap"] = True
@@ -502,7 +524,8 @@ def locate_missing(date_from=None, date_to=None, kinds=None, area=None):
 	if status.get("state") in ("queued", "running") and time.time() - flt(status.get("updated_at")) < _STALE_AFTER_SECONDS:
 		return status
 	status = _set_status(state="queued", done=0, jobs=0, located=0, lookups=0, by=frappe.session.user)
-	_enqueue(method="nhk.api.planner.run_locate", queue="long", timeout=MAX_LOOKUPS_PER_RUN * 5, job_id=_JOB_ID,
+	# Time for every request to take its whole timeout, so a slow Nominatim ends the run by the cap, not the clock.
+	_enqueue(method="nhk.api.planner.run_locate", queue="long", timeout=MAX_LOOKUPS_PER_RUN * 17, job_id=_JOB_ID,
 			 deduplicate=True, filters={"date_from": date_from, "date_to": date_to, "kinds": kinds, "area": area})
 	return status
 
@@ -582,9 +605,13 @@ def trip(points):
 # assigning a group, through the desk's own paths
 # ---------------------------------------------------------------------------
 
+class NotAssignable(frappe.ValidationError):
+	"""The planner's own refusal of one job: expected, not logged."""
+
+
 def _category(technician_category):
 	if not technician_category or not frappe.db.exists("Technician Category", technician_category):
-		frappe.throw(_("Pick the technician category. It sets what the technician is paid."))
+		frappe.throw(_("Pick the technician category. It sets what the technician is paid."), NotAssignable)
 	return technician_category
 
 
@@ -628,7 +655,8 @@ def _reassign(job, technician, **_kwargs):
 
 	result = reassign_visit(job["visit"], technician.name)
 	if not result["moved"]:
-		frappe.throw(_("Visit {0} is already with {1}.").format(job["visit"], technician.name1 or technician.name))
+		frappe.throw(_("Visit {0} is already with {1}.").format(job["visit"], technician.name1 or technician.name),
+					 NotAssignable)
 	return _("Visit {0} moved to {1}.").format(job["visit"], technician.name1 or technician.name)
 
 
@@ -640,14 +668,14 @@ def assign(job_ids, technician_id, technician_category=None, pickup_category=Non
 	"""Give every job in `job_ids` (a JSON list of `jobs` ids) to one technician, in order.
 
 	Each job goes through its own existing path (`_ASSIGNERS`) and is committed on its own, so one that is
-	refused -- no longer waiting, someone already arrived, no category -- leaves the others alone. Returns
-	`results`: `id`, `ok`, `message` for each.
+	refused -- no longer waiting, someone already arrived, no category -- leaves the others alone. Each is read
+	again just before it is given out: the fork's paths do not check the order's status themselves. Returns
+	`results`: `id`, `ok`, `message` for each id, once.
 	"""
 	_require_office()
-	ids = _list(job_ids)
+	ids = list(dict.fromkeys(_list(job_ids)))
 	technician = ops._technician(technician_id)
 	technician.mobile_number = frappe.db.get_value("Technician Details", technician.name, "mobile_number")
-	current = {j["id"]: j for j in _jobs(ids=ids)}
 	options = {"technician_category": technician_category, "pickup_category": pickup_category,
 			   "pickup_date": pickup_date, "slot": slot}
 
@@ -656,20 +684,24 @@ def assign(job_ids, technician_id, technician_category=None, pickup_category=Non
 	frappe.db.commit()
 	results = []
 	for job_id in ids:
-		job = current.get(job_id)
 		try:
+			job = next(iter(_jobs(ids=[job_id])), None)
 			if not job:
-				frappe.throw(_("{0} is no longer waiting for a technician.").format(job_id.split(":", 1)[-1]))
+				frappe.throw(_("{0} is no longer waiting for a technician.").format(job_id.split(":", 1)[-1]),
+							 NotAssignable)
 			if not job["assignable"]:
 				frappe.throw(_("{0} has already arrived at {1}. Move it from the desk.").format(
-					job["technician_name"] or job["technician_id"], job["visit"]))
+					job["technician_name"] or job["technician_id"], job["visit"]), NotAssignable)
 			message = _ASSIGNERS[job["assign_by"]](job, technician, **options)
 			frappe.db.commit()
 			results.append({"id": job_id, "ok": True, "message": message})
 		except Exception as exc:
 			frappe.db.rollback()
-			if not isinstance(exc, (frappe.ValidationError, frappe.PermissionError)):
+			if not isinstance(exc, NotAssignable):
+				# The fork reports everything as a plain ValidationError, and its own Error Log went with the
+				# rollback: keep the trace, and commit it so the next job starts on a clean transaction.
 				frappe.log_error(title="Technician Planner: assign failed", message=frappe.get_traceback())
+				frappe.db.commit()
 			results.append({"id": job_id, "ok": False, "message": frappe.utils.strip_html(cstr(exc)) or _("Not assigned.")})
 		finally:
 			# The fork's share and throw leave messages for the desk to pop up; the page shows `results`.

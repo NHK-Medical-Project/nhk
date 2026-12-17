@@ -635,3 +635,55 @@ def test_a_migrate_installs_the_page_and_the_cache(cleanup):
 
 	assert frappe.db.exists("Page", "technician-planner")
 	assert frappe.db.exists("DocType", planner.CACHE_DOCTYPE)
+
+
+# --------------------------------------------------------------------------
+# review follow-ups
+# --------------------------------------------------------------------------
+
+def test_two_spellings_of_one_address_share_one_cache_row_and_both_get_the_pin(cleanup):
+	from nhk.api import planner
+
+	jobs = [{"precision": None, "candidates": [["address", "1 Same Street, Samepura"]], "saved_place": None},
+			{"precision": None, "candidates": [["address", "1 SAME STREET,  SAMEPURA"]], "saved_place": None}]
+	_forget_cache(cleanup, ["1 Same Street, Samepura"])
+	with _fake_nominatim({"1 Same Street, Samepura": (12.91, 77.61)}) as (asked, _slept):
+		planner.locate(jobs)
+	assert asked == ["1 Same Street, Samepura"], asked
+	placed = [{"saved_place": None, "candidates": [planner.Candidate(*c) for c in j["candidates"]]} for j in jobs]
+	planner._place(placed)
+	assert [(p["lat"], p["precision"]) for p in placed] == [(12.91, "address"), (12.91, "address")], placed
+
+
+def test_state_and_country_words_are_never_looked_up_as_a_locality(cleanup):
+	from nhk.api import planner
+
+	found = planner.candidates({"address": "12 Lake Road, Yemalur, Bengaluru, Karnataka, India - 560037"})
+	assert [(c.precision, c.query) for c in found] == [
+		("address", "12 Lake Road, Yemalur, Bengaluru, Karnataka, India - 560037"),
+		("area", "Yemalur, Bengaluru"), ("area", "Yemalur"), ("pincode", "560037"), ("city", "Bengaluru"),
+	], found
+
+
+def test_an_answer_far_from_the_office_counts_as_not_found(cleanup):
+	from nhk.api import planner
+
+	_forget_cache(cleanup, ["Far Away Street, 560555", "560555"])
+	jobs = [{"precision": None, "candidates": [["address", "Far Away Street, 560555"], ["pincode", "560555"]]}]
+	with _fake_nominatim({"Far Away Street, 560555": (28.61, 77.21), "560555": (12.93, 77.62)}) as (asked, _slept):
+		summary = planner.locate(jobs)
+	assert asked == ["Far Away Street, 560555", "560555"] and summary["located"] == 1, (asked, summary)
+	assert not frappe.db.get_value(planner.CACHE_DOCTYPE, planner.cache_key("Far Away Street, 560555"), "found")
+
+
+def test_a_repeated_or_malformed_id_is_one_refusal_not_a_second_visit(cleanup):
+	so = _waiting_first_technician("Sales")
+	_order_fields(cleanup, so)
+	since = frappe.utils.now_datetime()
+	try:
+		results = _assign(["order:" + so, "order:" + so, "nonsense"], technician_category="Order")
+	finally:
+		visits = _forget_what_assigning_made(cleanup, so, since)
+	assert [r["id"] for r in results] == ["order:" + so, "nonsense"], results
+	assert results[0]["ok"] and not results[1]["ok"], results
+	assert len(visits) == 1, visits

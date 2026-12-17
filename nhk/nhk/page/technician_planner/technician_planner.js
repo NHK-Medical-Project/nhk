@@ -247,7 +247,7 @@ nhk.TechnicianPlanner = class TechnicianPlanner {
 		const esc = frappe.utils.escape_html;
 		const rows = [
 			[__("Kind"), __(job.kind)],
-			[__("Status"), job.stage],
+			[__("Status"), esc(job.stage)],
 			[__("Order"), job.sales_order ? `<a href="/app/sales-order/${encodeURIComponent(job.sales_order)}">${esc(job.sales_order)}</a>` : ""],
 			[__("Visit"), job.visit ? `<a href="/app/technician-visit-entry/${encodeURIComponent(job.visit)}">${esc(job.visit)}</a>` : ""],
 			[__("Mobile"), esc(job.mobile || "")],
@@ -463,7 +463,9 @@ nhk.TechnicianPlanner = class TechnicianPlanner {
 		const pickups = movable.some((j) => j.assign_by === "pickup");
 		const moving = movable.filter((j) => j.state === "assigned");
 		const nearest = this.nearest_for && this.nearest_for.job === stops[0].id
-			? this.nearest_for.rows.find((t) => t.km != null) : null;
+			// The nearest technician on duty, else the nearest with a known position.
+			? this.nearest_for.rows.find((t) => t.km != null && t.on_duty) || this.nearest_for.rows.find((t) => t.km != null)
+			: null;
 
 		const list = stops.map((j, i) => `<div>${i + 1}. ${esc(j.patient_name || j.sales_order)} · ${esc(__(j.kind))}
 			· <span class="text-muted">${esc(j.stage)}</span>${j.assignable ? "" : ` · <b>${__("skipped: technician has arrived")}</b>`}</div>`).join("");
@@ -475,7 +477,7 @@ nhk.TechnicianPlanner = class TechnicianPlanner {
 					(moving.length ? `<div class="small text-warning">${__("{0} already with a technician will be moved, as Reassign does.", [moving.length])}</div>` : "") },
 				{ fieldtype: "Link", fieldname: "technician_id", label: __("Technician"), options: "Technician Details", reqd: 1,
 					default: nearest ? nearest.technician_id : null,
-					description: nearest ? __("Nearest to the first stop: {0} ({1} km)", [nearest.technician_name, nearest.km]) : "" },
+					description: nearest ? __("Nearest to the first stop: {0} ({1} km)", [esc(nearest.technician_name), nearest.km]) : "" },
 				{ fieldtype: "Link", fieldname: "technician_category", label: __("Technician Category"), options: "Technician Category",
 					reqd: needs_category ? 1 : 0, hidden: needs_category ? 0 : 1,
 					description: __("For new orders: it sets what the technician is paid.") },
