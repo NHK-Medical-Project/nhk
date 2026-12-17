@@ -7,8 +7,8 @@ Hospital whose name equals that text once both are normalised (`normalise`): cas
 aside, nothing else. No fuzzy guessing: when no Hospital matches, or more than one does, the doctor is left
 without one. The free text itself is kept. `modified` is not changed.
 
-It writes no Sales Order. An order's Hospital Name is fetched from its doctor only when a draft is saved, and
-ticket 21's patch filled the rest from the doctor's Hospital as it was then.
+It writes no Sales Order itself. The next patch, `fill_hospital_name_of_linked_doctors`, fills Hospital Name on
+every order left empty whose doctor has a Hospital: those of the doctors it links, and any other.
 
 It prints the counts (matched, ambiguous, unmatched) and writes every doctor left without a Hospital, with the
 reason and, when ambiguous, the Hospitals it could be, to the site's private folder (`unmatched_csv_path`), for

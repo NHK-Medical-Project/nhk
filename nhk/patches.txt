@@ -18,3 +18,4 @@ nhk.patches.v3_0.task_permissions_for_operations
 nhk.patches.v3_0.mark_urgent_call_urgent
 nhk.patches.v3_0.fill_order_hospital_name
 nhk.patches.v3_0.link_referrer_hospital
+nhk.patches.v3_0.fill_hospital_name_of_linked_doctors

@@ -11,10 +11,25 @@ Run once by `bench migrate`; running it again changes nothing.
 
 import frappe
 
+#: A Sales Order `so` joined to its Referrer `r`.
+ORDERS_AND_REFERRERS = "`tabSales Order` so join `tabReferrer` r on r.name = so.custom_referrer"
+#: The order has no Hospital Name and its Referrer has a Hospital.
+EMPTY_BUT_REFERRER_HAS_ONE = "ifnull(so.custom_referrer_hospital, '') = '' and ifnull(r.hospital, '') != ''"
+
+
+def fill():
+	"""Copy the Referrer's Hospital onto every order, of any docstatus, that has no Hospital Name while its Referrer
+	has a Hospital. Only that column is written: no hooks run and `modified` is kept. Returns the orders filled."""
+	names = frappe.db.sql_list(
+		"select so.name from %s where %s" % (ORDERS_AND_REFERRERS, EMPTY_BUT_REFERRER_HAS_ONE)
+	)
+	if names:
+		frappe.db.sql(
+			"update %s set so.custom_referrer_hospital = r.hospital where %s"
+			% (ORDERS_AND_REFERRERS, EMPTY_BUT_REFERRER_HAS_ONE)
+		)
+	return names
+
 
 def execute():
-	frappe.db.sql(
-		"""update `tabSales Order` so join `tabReferrer` r on r.name = so.custom_referrer
-		set so.custom_referrer_hospital = r.hospital
-		where ifnull(so.custom_referrer_hospital, '') = '' and ifnull(r.hospital, '') != ''"""
-	)
+	fill()

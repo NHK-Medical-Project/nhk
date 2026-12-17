@@ -1,11 +1,12 @@
 """The doctor's Hospital is the linked one (V3 ticket 26, the owner's decisions of 17 Dec): the free-text
-Hospital Name on the Referrer is hidden in the desk, and a patch links the Hospital that free text names exactly.
+Hospital Name on the Referrer is hidden in the desk, a patch links the Hospital that free text names exactly, and
+the next one fills Hospital Name on the orders whose doctor now has a Hospital.
 
 Run:  cd ~/bench-nhk/sites && ../env/bin/python ../apps/nhk/nhk/tests/test_referrer_hospital.py
 
 The patch tests make their own Hospitals, doctors and orders and delete them afterwards; any of the site's own
-doctors the patch could link are put back as they were. The fixture test syncs only the Property Setter fixture,
-as a migrate would; run it only on a test site.
+doctors the patch could link, and the orders the fill reaches, are put back as they were. The fixture test syncs
+only the Property Setter fixture, as a migrate would; run it only on a test site.
 """
 
 import csv
@@ -135,6 +136,62 @@ def test_linking_a_doctors_hospital_leaves_their_sales_orders_as_they_are(cleanu
 	assert doctor in result["matched"] and frappe.db.get_value("Referrer", doctor, "hospital") == hospital
 	# Hospital Name on an order is what it was when the order was made (ticket 21); the patch writes no order.
 	assert {n: frappe.db.get_value("Sales Order", n, ORDER_FIELDS) for n in (draft, submitted)} == before
+
+
+def test_the_next_patch_fills_hospital_name_on_orders_whose_doctor_now_has_a_hospital(cleanup):
+	from nhk.patches.v3_0.fill_order_hospital_name import EMPTY_BUT_REFERRER_HAS_ONE, ORDERS_AND_REFERRERS
+	from nhk.patches.v3_0.fill_hospital_name_of_linked_doctors import fill
+
+	tag = uuid.uuid4().hex[:8]
+	hospital = _hospital(cleanup, "Test Hosp %s Fill" % tag)
+	other = _hospital(cleanup, "Test Hosp %s Fill Other" % tag)
+	# One doctor the link patch links now, one linked before it ran (as on a site where it already ran).
+	doctor = _doctor(cleanup, "Test Hosp %s Fill" % tag)
+	prelinked = _doctor(cleanup, "Typed Elsewhere %s" % tag, hospital=other)
+	unlinked = _doctor(cleanup, "Test Hosp %s Nowhere" % tag)
+	user = _sales_users(1)[0]
+	draft, submitted, cancelled, kept, earlier, nowhere = (_submit(cleanup, user) for _ in range(6))
+	for name in (submitted, cancelled, kept, earlier):
+		_submitted(cleanup, name)
+	frappe.db.set_value("Sales Order", cancelled, "docstatus", 2, update_modified=False)
+	for name in (draft, submitted, cancelled):
+		frappe.db.set_value("Sales Order", name, {"custom_referrer": doctor, "custom_referrer_hospital": None},
+			update_modified=False)
+	frappe.db.set_value("Sales Order", earlier, {"custom_referrer": prelinked, "custom_referrer_hospital": ""},
+		update_modified=False)
+	# An order that names a Hospital keeps it; one whose doctor has none stays empty.
+	frappe.db.set_value("Sales Order", kept, {"custom_referrer": doctor, "custom_referrer_hospital": other},
+		update_modified=False)
+	frappe.db.set_value("Sales Order", nowhere, {"custom_referrer": unlinked, "custom_referrer_hospital": None},
+		update_modified=False)
+	mine = (draft, submitted, cancelled, kept, earlier, nowhere)
+	before = {n: frappe.db.get_value("Sales Order", n, "*", as_dict=True) for n in mine}
+
+	_run_patch(cleanup)
+	# The site's own orders the fill reaches, counted once the link patch has linked the site's own doctors, are
+	# emptied again afterwards.
+	for site_order in frappe.db.sql_list("select so.name from %s where %s and so.name not in %%(mine)s"
+			% (ORDERS_AND_REFERRERS, EMPTY_BUT_REFERRER_HAS_ONE), {"mine": mine}):
+		cleanup.restore("Sales Order", site_order, "custom_referrer_hospital")
+	filled = fill()
+
+	assert frappe.db.get_value("Referrer", doctor, "hospital") == hospital
+	after = {n: frappe.db.get_value("Sales Order", n, "*", as_dict=True) for n in mine}
+	for name in (draft, submitted, cancelled):
+		assert after[name].custom_referrer_hospital == hospital, (name, after[name].custom_referrer_hospital)
+	assert after[earlier].custom_referrer_hospital == other, after[earlier].custom_referrer_hospital
+	assert after[kept].custom_referrer_hospital == other and after[nowhere].custom_referrer_hospital is None
+	# Only Hospital Name changes: not `modified`, not the docstatus, nothing else.
+	for name in mine:
+		changed = {k for k in before[name] if before[name][k] != after[name][k]}
+		assert changed <= {"custom_referrer_hospital"}, (name, changed)
+	assert {draft, submitted, cancelled, earlier} <= set(filled) and not {kept, nowhere} & set(filled), filled
+
+	# Run again, it fills nothing.
+	assert fill() == []
+	patches = frappe.get_file_items(frappe.get_app_path("nhk", "patches.txt"))
+	assert patches.index("nhk.patches.v3_0.fill_hospital_name_of_linked_doctors") == patches.index(
+		"nhk.patches.v3_0.link_referrer_hospital") + 1
 
 
 def test_the_free_text_hospital_is_hidden_on_the_referrer_form_and_kept(cleanup):
