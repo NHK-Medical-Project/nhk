@@ -164,6 +164,8 @@ doc_events = {
 			"nhk.api.assignment.sync_assignment",
 			# Push the technician's phone when a visit becomes theirs.
 			"nhk.api.notify.on_visit_update",
+			# Tell the order's Sales Person when the visit is done (V3 ticket 30).
+			"nhk.api.notify.on_visit_completed",
 		],
 	},
 	# The order's DELIVERED / Submitted To Office close their visits in the
@@ -187,6 +189,8 @@ doc_events = {
 		# Ready for Delivery / DISPATCHED only from the status before them, so a
 		# stale form cannot roll back an order that has already moved on.
 		"before_update_after_submit": "nhk.api.order_steps.refuse_out_of_order_step",
+		# Tell the order's Sales Person the office submitted it (V3 ticket 30).
+		"on_submit": "nhk.api.notify.on_order_submit",
 		# After the fork's own: a device still linked to the cancelled order,
 		# and out nowhere else, goes back to Available.
 		"on_cancel": "nhk.api.renewal_cancel.release_devices_left_on_cancelled_order",
@@ -206,6 +210,8 @@ doc_events = {
 # ---------------
 scheduler_events = {
    "cron":{
+      # V3 ticket 30: each Sales Person's Reminders due today, hourly from 9:00 to 21:00 (site time).
+      "0 9-21 * * *": ["nhk.api.notify.reminders_due"],
       #  "0 */2 * * *":
       #      [
       #      "erpnext.selling.doctype.sales_order.sales_order.validate_and_update_payment_status_for_all",
@@ -372,10 +378,13 @@ fixtures = [
 	# the app (nhk.api.sales_person.set_pcc_remarks) or in the desk; and the mark
 	# the order form sets when the mobile is another Customer's (nhk.api.order_form).
 	# The fields that make a Task a Request or a Reminder (nhk.api.sales_person.raise_request).
+	# V3 ticket 30: the event and push data each alert kept for the notifications page carries
+	# (nhk.api.notifications).
 	{"dt": "Custom Field", "filters": [["name", "in", [
 		"Sales Order-custom_pcc_remarks", "Sales Order-custom_possible_duplicate",
 		"Task-custom_request_type", "Task-custom_sales_order", "Task-custom_raised_by_sales_person",
 		"Task-custom_private",
+		"Notification Log-custom_nhk_event", "Notification Log-custom_nhk_data",
 	]]]},
 	# V3: Operations' Draft Orders workspace and the Custom HTML Block it shows,
 	# which lived only in the database until now. As fixtures, every migrate puts

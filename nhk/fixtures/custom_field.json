@@ -102,5 +102,40 @@
   "no_copy": 1,
   "read_only": 1,
   "translatable": 0
+ },
+ {
+  "description": "The app's alert event (nhk.api.notify): what a tap on it opens.",
+  "docstatus": 0,
+  "doctype": "Custom Field",
+  "dt": "Notification Log",
+  "fieldname": "custom_nhk_event",
+  "fieldtype": "Data",
+  "insert_after": "link",
+  "label": "NHK Event",
+  "modified": "2026-12-17 12:00:00.000000",
+  "module": "nhk",
+  "name": "Notification Log-custom_nhk_event",
+  "no_copy": 1,
+  "read_only": 1,
+  "search_index": 1,
+  "translatable": 0
+ },
+ {
+  "description": "The data the alert's push carries, as JSON (nhk.api.notifications).",
+  "docstatus": 0,
+  "doctype": "Custom Field",
+  "dt": "Notification Log",
+  "fieldname": "custom_nhk_data",
+  "fieldtype": "Code",
+  "hidden": 1,
+  "insert_after": "custom_nhk_event",
+  "label": "NHK Data",
+  "modified": "2026-12-17 12:00:00.000000",
+  "module": "nhk",
+  "name": "Notification Log-custom_nhk_data",
+  "no_copy": 1,
+  "options": "JSON",
+  "read_only": 1,
+  "translatable": 0
  }
 ]
