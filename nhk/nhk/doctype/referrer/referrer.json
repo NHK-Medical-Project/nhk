@@ -42,7 +42,6 @@
    "fieldname": "mobile_number",
    "fieldtype": "Data",
    "label": "Mobile Number",
-   "reqd": 1,
    "unique": 1
   },
   {
@@ -133,7 +132,7 @@
  ],
  "index_web_pages_for_search": 1,
  "links": [],
- "modified": "2025-09-30 10:33:57.654835",
+ "modified": "2026-12-03 15:50:24.110474",
  "modified_by": "Administrator",
  "module": "nhk",
  "name": "Referrer",

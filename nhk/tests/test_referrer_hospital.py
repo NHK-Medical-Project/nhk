@@ -10,6 +10,7 @@ only the Property Setter fixture, as a migrate would; run it only on a test site
 """
 
 import csv
+import json
 import os
 import sys
 import tempfile
@@ -218,6 +219,35 @@ def test_the_free_text_hospital_is_hidden_on_the_referrer_form_and_kept(cleanup)
 	assert field.hidden == 1 and field.fieldtype == "Data"
 	# The column stays, and with it the typed text (the patch test checks the text is kept).
 	assert frappe.db.has_column("Referrer", "hospital_name")
+
+
+def test_a_doctors_mobile_number_is_optional_but_still_unique(cleanup):
+	"""As on live since the desk change of 3 Dec (V3 ticket 29): Mobile Number is not mandatory, still unique."""
+	def doctor(mobile):
+		doc = frappe.get_doc({"doctype": "Referrer", "doctor_name": "Dr Mobile Test %s" % uuid.uuid4().hex[:6],
+			"mobile_number": mobile, "status": "Active"})
+		doc.insert(ignore_permissions=True)
+		cleanup.add("Referrer", doc.name)
+		return doc.name
+
+	# The code ships what live has; the site's meta follows it after a migrate.
+	with open(frappe.get_app_path("nhk", "nhk", "doctype", "referrer", "referrer.json")) as f:
+		shipped = next(d for d in json.load(f)["fields"] if d["fieldname"] == "mobile_number")
+	assert (shipped.get("reqd", 0), shipped.get("unique", 0)) == (0, 1), shipped
+	field = frappe.get_meta("Referrer").get_field("mobile_number")
+	assert (field.reqd, field.unique) == (0, 1), (field.reqd, field.unique)
+	# Two doctors without a mobile number are both saved: an empty mobile is not a duplicate.
+	for name in (doctor(None), doctor("")):
+		assert not frappe.db.get_value("Referrer", name, "mobile_number")
+	mobile = _mobile()
+	doctor(mobile)
+	try:
+		doctor(mobile)
+	except frappe.UniqueValidationError:
+		pass
+	else:
+		raise AssertionError("a second doctor with mobile %s was saved" % mobile)
+	assert frappe.db.count("Referrer", {"mobile_number": mobile}) == 1
 
 
 if __name__ == "__main__":
