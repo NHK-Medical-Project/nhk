@@ -398,11 +398,11 @@ def test_the_patch_fills_hospital_name_on_orders_that_have_none(cleanup):
 	frappe.db.set_value("Sales Order", none, {"custom_referrer": None, HOSPITAL: None}, update_modified=False)
 	modified = {n: frappe.db.get_value("Sales Order", n, "modified") for n in (empty, kept, none)}
 	# The site's own orders the patch would fill are emptied again afterwards (the migrate already filled them).
-	for other in frappe.db.sql("""select so.name from `tabSales Order` so join `tabReferrer` r
+	for site_order in frappe.db.sql("""select so.name from `tabSales Order` so join `tabReferrer` r
 			on r.name = so.custom_referrer where ifnull(so.custom_referrer_hospital, '') = ''
 			and ifnull(r.hospital, '') != '' and so.name not in %(mine)s""", {"mine": (empty, kept, none)},
 			pluck=True):
-		cleanup.restore("Sales Order", other, HOSPITAL)
+		cleanup.restore("Sales Order", site_order, HOSPITAL)
 
 	fill_order_hospital_name.execute()
 

@@ -17,3 +17,4 @@ nhk.patches.v3_0.seed_request_types
 nhk.patches.v3_0.task_permissions_for_operations
 nhk.patches.v3_0.mark_urgent_call_urgent
 nhk.patches.v3_0.fill_order_hospital_name
+nhk.patches.v3_0.link_referrer_hospital

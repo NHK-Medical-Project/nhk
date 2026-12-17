@@ -369,9 +369,9 @@ def _doctor_answer(values):
 # the order's doctor (V3 ticket 26)
 # ---------------------------------------------------------------------------
 
-#: The doctor master. Each row is a doctor who refers patients: `doctor_name`, `hospital` (a Hospital) and the
-#: free-text `hospital_name` say who and where. It also holds each doctor's commission, never shown to a Sales
-#: Person.
+#: The doctor master. Each row is a doctor who refers patients: `doctor_name` and `hospital` (a Hospital) say who
+#: and where. Its older free-text `hospital_name` is kept but hidden in the desk and used nowhere (the owner,
+#: 17 Dec). It also holds each doctor's commission, never shown to a Sales Person.
 REFERRER = "Referrer"
 #: The Sales Order's link to its doctor, and the Referrer Name and Hospital Name (ticket 21) fetched from it.
 REFERRER_FIELD = "custom_referrer"

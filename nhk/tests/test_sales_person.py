@@ -1200,14 +1200,14 @@ def test_doctors_finds_doctors_by_name_mobile_hospital_or_id_with_their_hospital
 	inactive = _doctor(cleanup, "Dr Inactive %s" % tag, status="Inactive")
 
 	page = _as(mine, sales_person.doctors, tag)
-	assert [r["id"] for r in page["rows"]] == [inactive, linked, typed], page
+	assert [r["id"] for r in page["rows"]] == [linked, typed, inactive], page
 	assert page["next_start"] is None, page
 	by_id = {r["id"]: r for r in page["rows"]}
+	# Only the linked Hospital, never the free-text one (the owner, 17 Dec).
 	assert by_id[linked] == {"id": linked, "doctor_name": "Dr Linked %s" % tag, "hospital": hospital,
-		"hospital_text": "Old Clinic %s" % tag, "speciality": "Pulmonology", "status": "Active"}, by_id[linked]
-	# The name as a person reads it, and the free-text hospital when no Hospital is linked.
-	assert (by_id[typed]["doctor_name"], by_id[typed]["hospital"], by_id[typed]["hospital_text"]) == (
-		"Dr Typed %s" % tag, None, "Typed Clinic %s" % tag), by_id[typed]
+		"speciality": "Pulmonology", "status": "Active"}, by_id[linked]
+	# The name as a person reads it; no Hospital when none is linked, whatever was typed.
+	assert (by_id[typed]["doctor_name"], by_id[typed]["hospital"]) == ("Dr Typed %s" % tag, None), by_id[typed]
 	assert by_id[inactive]["status"] == "Inactive"
 	# Nothing confidential: no commission, balance or the doctor's own phone.
 	assert not {"mobile_number", "balance", "sales_commision", "rental_commision"} & set(by_id[linked])
@@ -1216,8 +1216,9 @@ def test_doctors_finds_doctors_by_name_mobile_hospital_or_id_with_their_hospital
 		return [r["id"] for r in _as(mine, sales_person.doctors, search)["rows"]]
 
 	assert found("+91 " + mobile[:5] + " " + mobile[5:]) == [linked]
-	assert found(hospital) == [linked] and found("old clinic " + tag) == [linked]
-	assert found("Typed Clinic " + tag) == [typed]
+	assert found(hospital) == [linked] and found(hospital.lower()) == [linked]
+	# The free-text hospital is not searched.
+	assert found("old clinic " + tag) == [] and found("Typed Clinic " + tag) == []
 	# An ID's digits may also be in someone's mobile number.
 	assert linked in found(linked)
 	assert found("dr linked " + tag.upper()) == [linked]
@@ -1242,6 +1243,29 @@ def test_doctors_pages_by_start_and_limit(cleanup):
 	everyone = _as(mine, sales_person.doctors, limit=1000)
 	assert len(everyone["rows"]) == sales_person.MAX_DOCTORS and everyone["next_start"] == sales_person.MAX_DOCTORS
 	assert len(_as(mine, sales_person.doctors)["rows"]) == sales_person.DEFAULT_DOCTORS
+
+
+def test_doctors_lists_active_doctors_first_then_the_rest_each_by_name_page_by_page(cleanup):
+	from nhk.api import sales_person
+
+	mine = _sales_users(1)[0]
+	tag = uuid.uuid4().hex[:8]
+	# Made out of order; the status empty on one, as on four of the site's doctors.
+	statuses = {"E": "", "A": "Inactive", "D": "Active", "C": "Inactive", "B": "Active"}
+	ids = {letter: _doctor(cleanup, "Dr %s %s" % (letter, tag), status=status) for letter, status in statuses.items()}
+	expected = [ids[letter] for letter in ("B", "D", "A", "C", "E")]
+
+	assert [r["id"] for r in _as(mine, sales_person.doctors, tag)["rows"]] == expected
+	# Paging keeps that order: every doctor once, none skipped.
+	seen, start = [], 0
+	while start is not None:
+		page = _as(mine, sales_person.doctors, tag, limit=2, start=start)
+		seen += [r["id"] for r in page["rows"]]
+		start = page["next_start"]
+	assert seen == expected, seen
+	# Without a search too, the Active doctors come before every other.
+	active = [r["status"] == "Active" for r in _as(mine, sales_person.doctors, limit=100)["rows"]]
+	assert active[0] and active == sorted(active, reverse=True), active
 
 
 def test_a_sales_person_sets_the_doctor_of_their_draft_as_the_desk_would(cleanup):

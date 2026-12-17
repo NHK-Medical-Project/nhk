@@ -556,17 +556,20 @@ def _doctor_of(row):
 
 @frappe.whitelist()
 def doctors(search=None, limit=DEFAULT_DOCTORS, start=0):
-	"""One page of the doctor master (Referrer), by name, for the caller to pick their order's doctor from.
+	"""One page of the doctor master (Referrer), Active doctors first and then the rest, each by name, for the
+	caller to pick their order's doctor from (the app greys out the others; the owner, 17 Dec).
 
-	`search` matches the doctor's ID, name, linked Hospital or free-text
-	hospital, or their mobile number (four digits or more; +91 and spaces do
-	not matter). Every doctor is listed whatever their Status (Active,
-	Inactive or none): Operations link Inactive doctors to new orders every
-	week, and few doctors are tied to a Sales Person (ticket 26 evidence).
-	Each row: `id`, `doctor_name`, `hospital` (the linked Hospital, which
-	becomes the order's Hospital Name), `hospital_text` (the free-text one),
-	`speciality` and `status`. Never the doctor's phone or commission.
-	`next_start` is the `start` of the next page, None on the last.
+	`search` matches the doctor's ID, name or linked Hospital, or their
+	mobile number (four digits or more; +91 and spaces do not matter). Every
+	doctor is listed whatever their Status (Active, Inactive or none):
+	Operations link Inactive doctors to new orders every week, and few
+	doctors are tied to a Sales Person (ticket 26 evidence). Each row: `id`,
+	`doctor_name`, `hospital` (the linked Hospital, whose ID is its name, and
+	which becomes the order's Hospital Name), `speciality` and `status`. The
+	free-text Hospital Name on the Referrer is neither returned nor searched:
+	the owner keeps only the linked Hospital (17 Dec), and it is hidden in the
+	desk. Never the doctor's phone or commission. `next_start` is the `start`
+	of the next page, None on the last.
 	"""
 	current_sales_person()
 	limit = min(max(cint(limit) or DEFAULT_DOCTORS, 1), MAX_DOCTORS)
@@ -575,15 +578,14 @@ def doctors(search=None, limit=DEFAULT_DOCTORS, start=0):
 	values = {"limit": limit + 1, "start": start}
 	where = ""
 	if search:
-		where = "where " + _search_clause(search, ("r.name", "r.doctor_name", "r.hospital", "r.hospital_name"),
+		where = "where " + _search_clause(search, ("r.name", "r.doctor_name", "r.hospital"),
 			"r.mobile_number", values)
 	rows = frappe.db.sql(
 		f"""
 		select r.name as id, trim(r.doctor_name) as doctor_name, nullif(r.hospital, '') as hospital,
-			nullif(trim(r.hospital_name), '') as hospital_text, nullif(trim(r.speciality), '') as speciality,
-			ifnull(r.status, '') as status
+			nullif(trim(r.speciality), '') as speciality, ifnull(r.status, '') as status
 		from `tab{REFERRER}` r {where}
-		order by trim(r.doctor_name), r.name
+		order by ifnull(r.status, '') = 'Active' desc, trim(r.doctor_name), r.name
 		limit %(limit)s offset %(start)s
 		""",
 		values,

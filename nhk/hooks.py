@@ -388,6 +388,9 @@ fixtures = [
 		"Draft Orders", "Operations Orders", "Operations Tasks",
 	]]]},
 	{"dt": "Workspace", "filters": [["name", "in", ["Draft Orders", "Operations"]]]},
+	# V3 ticket 26: a doctor's Hospital is the linked one only (the owner, 17 Dec), so the Referrer's older
+	# free-text Hospital Name is hidden on its form; its data stays.
+	{"dt": "Property Setter", "filters": [["name", "in", ["Referrer-hospital_name-hidden"]]]},
 ]
 
 
