@@ -15,11 +15,21 @@ muted by `frappe.flags.nhk_mute_notifications` (the test harness):
 * `task_assigned` -- a Task was assigned to a Sales Person: to them
   (`nhk.api.request_queue.assign_to_sales_person`).
 * `urgent_request` -- a Request of a type with the Urgent check was raised: to
-  every enabled NHK Admin with a device (`nhk.overrides.task`).
+  every enabled NHK Admin (`nhk.overrides.task`).
+
+V3 ticket 30 (the owner, 17 Dec) adds three for the Sales Person:
+
+* `order_submitted` -- the office submitted their Sales Order (`on_submit`).
+* `visit_completed` -- a technician's visit on their order is done: its
+  completion time was just set (`on_update` on Technician Visit Entry).
+* `reminder_due` -- one of their Reminders is due today (`reminders_due`, an
+  hourly cron job in the day).
+
+**The notifications page.** Each alert is also kept for each recipient, phone
+or not, push working or not (`nhk.api.notifications`), before it is pushed.
 
 No one is alerted about what they did themselves: an office Sales Person who
-completes their own Request, or raises an urgent one, is not told. There are no
-other alerts (spec story 71).
+completes their own Request, or raises an urgent one, is not told.
 
 **To the technician.** Hooked on Technician Visit Entry `on_update`, which
 runs on insert as well: a visit with no previous version is a new assignment,
@@ -50,9 +60,9 @@ from typing import NamedTuple
 
 import frappe
 from frappe import _
-from frappe.utils import cstr, format_date, format_datetime, get_fullname, strip_html
+from frappe.utils import cstr, format_date, format_datetime, get_fullname, getdate, strip_html
 
-from nhk.api import addresses
+from nhk.api import addresses, notifications
 from nhk.api.devices import tokens_for
 from nhk.api.guards import OPEN_STATUSES, RESPONSE_REJECTED
 
@@ -72,6 +82,12 @@ ORDER_FROM_FORM = "order_from_form"
 REQUEST_COMPLETED = "request_completed"
 TASK_ASSIGNED = "task_assigned"
 URGENT_REQUEST = "urgent_request"
+ORDER_SUBMITTED = "order_submitted"
+VISIT_COMPLETED = "visit_completed"
+REMINDER_DUE = "reminder_due"
+
+#: Each notification kept is its own step: one that fails leaves nothing half-written (`_deliver`).
+SAVEPOINT = "nhk_notification"
 
 
 
@@ -179,12 +195,12 @@ def order_from_form(order_name, sales_person):
 	"""A new Sales Order came in through `sales_person`'s form link: alert them."""
 	from nhk.api.sales_person import login_of
 
-	_queue(ORDER_FROM_FORM, order_name, [login_of(sales_person)])
+	alert(ORDER_FROM_FORM, order_name, [login_of(sales_person)])
 
 
 def task_assigned(task_name, user):
 	"""Task `task_name` was just assigned to `user`, a Sales Person's login: alert them."""
-	_queue(TASK_ASSIGNED, task_name, [user], assigned_by=frappe.session.user)
+	alert(TASK_ASSIGNED, task_name, [user], assigned_by=frappe.session.user)
 
 
 def on_task_insert(task):
@@ -193,7 +209,7 @@ def on_task_insert(task):
 	from nhk.api.sales_person import REQUEST_TYPE_FIELD
 
 	if task.get(REQUEST_TYPE_FIELD) and task.get(REQUEST_TYPE_FIELD) in urgent_types():
-		_queue(URGENT_REQUEST, task.name, _nhk_admins())
+		alert(URGENT_REQUEST, task.name, _nhk_admins())
 
 
 def on_task_update(task):
@@ -206,11 +222,61 @@ def on_task_update(task):
 	before = task.get_doc_before_save()
 	if not before or before.status == "Completed":
 		return
-	_queue(REQUEST_COMPLETED, task.name, [login_of(task.get(RAISED_BY))])
+	alert(REQUEST_COMPLETED, task.name, [login_of(task.get(RAISED_BY))])
+
+
+# ---------------------------------------------------------------------------
+# to the order's Sales Person, for their notifications page (V3 ticket 30)
+# ---------------------------------------------------------------------------
+
+
+def on_order_submit(doc, method=None):
+	"""`on_submit` on Sales Order: the office submitted the order, so its Sales Person is told."""
+	from nhk.api.sales_person import login_of
+
+	alert(ORDER_SUBMITTED, doc.name, [login_of(doc.get("sales_person"))], submitted_by=frappe.session.user)
+
+
+def on_visit_completed(doc, method=None):
+	"""`on_update` on Technician Visit Entry: a visit that just became done tells the order's Sales Person, once.
+
+	Done is either of: its status moved into a completion status (the technician's app, the desk, the old
+	`nhk.custom_script.change_status`), or its completion time was just set (the order's DELIVERED / Submitted
+	To Office, whose status the core writes first with `db.set_value`; `nhk.api.visits`)."""
+	from nhk.api.sales_person import login_of
+	from nhk.api.visits import COMPLETION_STATUS
+
+	if not doc.sales_order_id:
+		return
+	before = doc.get_doc_before_save()
+	done = set(COMPLETION_STATUS.values())
+	became_done = doc.status in done and not (before and before.status in done)
+	stamped = doc.completed_at and not (before and before.completed_at)
+	if not (became_done or stamped) or notifications.sent_since(VISIT_COMPLETED, VISIT, doc.name):
+		return
+	sales_person = frappe.db.get_value(SALES_ORDER, doc.sales_order_id, "sales_person")
+	alert(VISIT_COMPLETED, doc.name, [login_of(sales_person)])
+
+
+def reminders_due():
+	"""Hourly from 9 in the morning to 9 at night (`scheduler_events`): each open Reminder due today tells the
+	Sales Person who set it, once. Reminders have a due date and no time, so the first run of the day tells
+	about all of them; later runs pick up a Reminder set for today after that, or a run that was missed."""
+	from nhk.api.sales_person import PRIVATE
+
+	today = getdate()
+	for task in frappe.get_all(
+		TASK,
+		filters={PRIVATE: 1, "exp_end_date": today, "status": ("not in", ("Completed", "Cancelled", "Template"))},
+		fields=["name", "owner"],
+	):
+		if not notifications.sent_since(REMINDER_DUE, TASK, task.name, today):
+			alert(REMINDER_DUE, task.name, [task.owner])
 
 
 def _nhk_admins():
-	"""Every enabled login holding NHK Admin. Those with no device are skipped when it is sent."""
+	"""Every enabled login holding NHK Admin. Each gets it on the notifications page; those with no device
+	get no push."""
 	return frappe.db.sql(
 		"""select distinct hr.parent from `tabHas Role` hr join `tabUser` u on u.name = hr.parent
 		where hr.parenttype = 'User' and hr.role = 'NHK Admin' and u.enabled = 1
@@ -219,9 +285,10 @@ def _nhk_admins():
 	)
 
 
-def _queue(event, name, users, **context):
-	"""Send `event` about `name` to `users` once the transaction commits. Muted in tests; the
-	caller is left out, so nobody is alerted about what they did themselves."""
+def alert(event, name, users, **context):
+	"""Send `event` (a key of `_EVENTS`) about record `name` to `users` once the transaction commits: kept on
+	their notifications page and pushed to their devices. Muted in tests; the caller is left out, so nobody is
+	alerted about what they did themselves."""
 	if frappe.flags.nhk_mute_notifications:
 		return
 	me = frappe.session.user
@@ -323,16 +390,69 @@ def urgent_request_message(task_name):
 	return title, body, _task_data(URGENT_REQUEST, task, title, body, raised_by=who)
 
 
-class _Event(NamedTuple):
-	"""What the sender knows about one event."""
+def _data(event, title, body, **ids):
+	"""An alert's push data: its event, the ids the app routes a tap by, and what it draws; strings only."""
+	return {"event": event, **{k: cstr(v) for k, v in ids.items()}, "title": title, "body": body}
 
-	#: The doctype of the record it is about (the FCM log's reference).
+
+def order_submitted_message(order_name, submitted_by):
+	"""What a Sales Person is told when the office submits their order."""
+	order = frappe.db.get_value(SALES_ORDER, order_name, ["name", "customer_name", "order_type"], as_dict=True)
+	patient = order.customer_name or _("Patient not named")
+	title = _("Order submitted · {0}").format(patient)
+	body = "\n".join([
+		_("Sales Order: {0}").format(order.name),
+		_("Submitted by {0}").format(get_fullname(submitted_by)),
+	])
+	return title, body, _data(ORDER_SUBMITTED, title, body, sales_order_id=order.name, customer=patient,
+		order_type=order.order_type)
+
+
+def visit_completed_message(visit_name):
+	"""What a Sales Person is told when the technician's visit on their order is done."""
+	visit = frappe.db.get_value(
+		VISIT, visit_name,
+		["name", "type", "status", "sales_order_id", "patient_name", "technician_name", "item_code"],
+		as_dict=True,
+	)
+	patient = visit.patient_name or frappe.db.get_value(SALES_ORDER, visit.sales_order_id, "customer_name") \
+		or _("Patient not named")
+	title = _("{0} · {1}").format(_(visit.status), patient)
+	body = "\n".join([
+		_("Sales Order: {0}").format(visit.sales_order_id),
+		_("Technician: {0}").format(visit.technician_name or _("not named")),
+		_("Item: {0}").format(_item(visit)),
+	])
+	return title, body, _data(VISIT_COMPLETED, title, body, visit_id=visit.name, type=visit.type,
+		sales_order_id=visit.sales_order_id, customer=patient)
+
+
+def reminder_due_message(task_name):
+	"""What a Sales Person is told on the day one of their Reminders falls due."""
+	task = _task(task_name)
+	title = _("Reminder due today")
+	body = "\n".join([cstr(task.subject), *_order_line(task.sales_order)])
+	return title, body, _task_data(REMINDER_DUE, task, title, body)
+
+
+class _Event(NamedTuple):
+	"""What the sender knows about one event.
+
+	Adding an event is one row in `_EVENTS` (with its constant and message) and one `alert(EVENT, name,
+	users)` where it happens; the push and the notifications page follow from the row.
+	"""
+
+	#: The doctype of the record it is about (the FCM log's and the notification's reference).
 	doctype: str
-	#: Makes (title, body, data) from the record's name and the context `_queue` was given.
+	#: Makes (title, body, data) from the record's name and the context `alert` was given. `data` has
+	#: `event`, `title` and `body` (the app draws the push from them), the ids the app routes a tap by,
+	#: and string values only (FCM).
 	message: Callable
-	#: Error Log titles when making or queueing it fails, and when Firebase refuses it.
+	#: Error Log titles when making or queueing it fails, when keeping it for the page fails, and when
+	#: Firebase refuses it.
 	failed: str = "Push notification failed"
 	push_failed: str = "Push failed"
+	save_failed: str = "Notification not kept"
 
 
 _EVENTS = {
@@ -342,6 +462,10 @@ _EVENTS = {
 	REQUEST_COMPLETED: _Event(TASK, request_completed_message),
 	TASK_ASSIGNED: _Event(TASK, task_assigned_message),
 	URGENT_REQUEST: _Event(TASK, urgent_request_message),
+	# V3 ticket 30 (the owner, 17 Dec): for the Sales Person's notifications page.
+	ORDER_SUBMITTED: _Event(SALES_ORDER, order_submitted_message),
+	VISIT_COMPLETED: _Event(VISIT, visit_completed_message),
+	REMINDER_DUE: _Event(TASK, reminder_due_message),
 }
 
 
@@ -351,18 +475,31 @@ _EVENTS = {
 
 
 def _deliver(event, name, users, **context):
-	"""Send `event` about `name` to every device of each of `users`. Runs after commit, so a raise here
-	would show an error for something that did happen: nothing gets out, failures are logged."""
+	"""Keep `event` about `name` for each of `users` (the app's notifications page, V3 ticket 30), then send
+	it to every device they have. Runs after commit, so a raise here would show an error for something that
+	did happen: nothing gets out, failures are logged."""
 	kind = _EVENTS[event]
 	try:
-		devices = [(user, token) for user in users for token in tokens_for(user)]
-		if not devices:
-			return
 		title, body, data = kind.message(name, **context)
 	except Exception:
 		frappe.log_error(title=kind.failed, message=frappe.get_traceback())
 		return
 
+	for user in users:
+		frappe.db.savepoint(SAVEPOINT)
+		try:
+			notifications.save(user, event, kind.doctype, name, title, body, data)
+		except Exception:
+			frappe.db.rollback(save_point=SAVEPOINT)
+			frappe.log_error(title=kind.save_failed, message=frappe.get_traceback())
+	# This runs after the commit, and nothing else would commit what was kept.
+	frappe.db.commit()
+
+	try:
+		devices = [(user, token) for user in users for token in tokens_for(user)]
+	except Exception:
+		frappe.log_error(title=kind.failed, message=frappe.get_traceback())
+		return
 	for user, token in devices:
 		try:
 			_send_one(token=token, title=title, body=body, data=data, user=user, doctype=kind.doctype, name=name)
