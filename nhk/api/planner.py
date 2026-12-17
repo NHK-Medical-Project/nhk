@@ -23,12 +23,21 @@ at a time, each committed on its own as if Operations had pressed the button on 
 `assign_technician` / `assign_technician_service` / `make_ready_for_delivery`, `pickup.assign_pickup_for_order`,
 and `assignment.reassign_visit` for a visit (never `force`: a visit someone has arrived at is moved from the desk).
 
-**Where a patient is.** The Customer's saved coordinates when there are any (244 of 17,275 customers on live).
-Otherwise the address is looked up on OpenStreetMap Nominatim -- never while the page loads, only by "Locate
-missing", a capped background run at one request a second (Nominatim's usage policy). Each text looked up is kept
-in `Geocode Cache`, found or not, so nothing is ever looked up twice. The Customer's own coordinate fields are
-left alone: `nhk.api.distance` pays technicians from them. When the address is not found, the locality, then the
-PIN code, then the city stand in, and the pin is marked approximate.
+**Where a patient is** (Lily, 18 Dec), best first, the source shown in the popup:
+
+1. `gps` -- the technician's phone at an earlier visit of the same order, else of the same patient (the latest
+   one; arrival or completion point, `Technician Visit Entry.start_/complete_latitude`).
+2. `exact` -- the Customer's saved coordinates (244 of 17,275 customers on live).
+3. `pluscode` -- a Plus Code in the order's address ("VHJC+W8R, Srinidhi Layout"), decoded here, no lookup.
+4. `link` -- a Google Maps link in the order's address or the Customer's GPS Location, followed once to read the
+   coordinates it leads to.
+5. `address` -- the order's address (`addresses.text_of`, as `addresses.for_order` shows it) looked up on
+   OpenStreetMap Nominatim; then, approximate, its locality (`area`), the PIN code (`pincode`), the city (`city`).
+
+Links and addresses are looked up only by "Locate missing", a capped background run at one request a second
+(Nominatim's usage policy), never while the page loads. Each one is kept in `Geocode Cache`, found or not, so
+nothing is looked up twice. The Customer's own coordinate fields are left alone: `nhk.api.distance` pays
+technicians from them.
 """
 
 import hashlib
@@ -36,6 +45,7 @@ import json
 import re
 import time
 from collections import namedtuple
+from urllib.parse import unquote
 
 import frappe
 import requests
@@ -173,7 +183,7 @@ def _stage(row):
 	return _("With {0} ({1})").format(name, _(row.technician_response))
 
 
-_CUSTOMER_FIELDS = ("name", "customer_name", "mobile_number", "mobile_no", "permanent_address", "delivery_address",
+_CUSTOMER_FIELDS = ("name", "customer_name", "mobile_number", "mobile_no", "custom_gps_location",
 					"city", "pincode", "deli_city", "deli_pincode", "custom_google_map_latitude",
 					"custom_google_map_longitude", "custom_latitude", "custom_longitude", "deli_latitude", "deli_longitude")
 
@@ -201,29 +211,56 @@ def _in_india(lat, lng):
 def _saved_place(customer):
 	"""The Customer's saved coordinates, if they are in India. A pair typed the wrong way round (latitude 77.8,
 	longitude 12.7: one real patient) is read the right way round; anything else outside India is ignored."""
-	for lat_field, lng_field in _SAVED_COORDINATES:
-		lat, lng = flt(customer.get(lat_field)), flt(customer.get(lng_field))
-		if _in_india(lat, lng):
-			return lat, lng
-		if _in_india(lng, lat):
-			return lng, lat
+	return next(filter(None, (_point(customer.get(lat), customer.get(lng)) for lat, lng in _SAVED_COORDINATES)), None)
+
+
+def _point(lat, lng):
+	"""(lat, lng) if it is in India, the right way round; else None."""
+	lat, lng = flt(lat), flt(lng)
+	if _in_india(lat, lng):
+		return lat, lng
+	if _in_india(lng, lat):
+		return lng, lat
 	return None
 
 
-def _address(row, customer):
-	"""The order's address (`addresses.text_of`), else the patient's own."""
-	text = addresses.text_of(row, row.area)
-	if not text:
-		text = next((t for t in (
-			addresses._plain(addresses.MAPS_URL.sub("", cstr(customer.get(f)))) for f in ("permanent_address", "delivery_address")
-		) if t), "")
-	return text
+def _visit_gps(orders, customers):
+	"""The technician's GPS at the latest visit with one: ({order: (lat, lng)}, {customer: (lat, lng)}).
+	The completion point first, else the arrival point: both are taken at the patient's home."""
+	by_order, by_customer = {}, {}
+	if not orders and not customers:
+		return by_order, by_customer
+	for row in frappe.db.sql(
+		"""select v.sales_order_id, coalesce(v.patient_id, so.customer) as customer,
+			v.complete_latitude, v.complete_longitude, v.start_latitude, v.start_longitude,
+			coalesce(v.completed_at, v.started_at, v.modified) as at
+		from `tabTechnician Visit Entry` v left join `tabSales Order` so on so.name = v.sales_order_id
+		where (ifnull(v.complete_latitude, 0) != 0 or ifnull(v.start_latitude, 0) != 0)
+			and (v.sales_order_id in %(orders)s or v.patient_id in %(customers)s or so.customer in %(customers)s)
+		order by at asc, v.creation asc""",
+		{"orders": sorted(orders) or [""], "customers": sorted(customers) or [""]}, as_dict=True,
+	):
+		point = _point(row.complete_latitude, row.complete_longitude) or _point(row.start_latitude, row.start_longitude)
+		if point:  # oldest first, so the latest wins
+			if row.sales_order_id:
+				by_order[row.sales_order_id] = point
+			if row.customer:
+				by_customer[row.customer] = point
+	return by_order, by_customer
+
+
+def _maps_links(*texts):
+	"""Every Google Maps link in `texts`, once each, as `addresses.for_order` cuts them out."""
+	found = (m.group(0).rstrip(".,)") for text in texts for m in addresses.MAPS_URL.finditer(cstr(text)))
+	return list(dict.fromkeys(found))
 
 
 def _jobs(date_from=None, date_to=None, kinds=None, area=None, ids=None):
 	"""The jobs, each a dict the page draws as it is (see `jobs`)."""
 	rows = _rows(date_from, date_to, ids=set(ids) if ids is not None else None)
 	customers = _customers({r.customer for r in rows if r.customer})
+	gps_by_order, gps_by_customer = _visit_gps({r.sales_order for r in rows if r.sales_order}, set(customers))
+	office = office_location()
 	kinds = set(_list(kinds)) or set(KINDS)
 	needle = cstr(area).strip().lower()
 
@@ -231,11 +268,16 @@ def _jobs(date_from=None, date_to=None, kinds=None, area=None, ids=None):
 	for row in rows:
 		customer = customers.get(row.customer) or frappe._dict()
 		kind = _kind(row)
-		address = _address(row, customer)
+		address = addresses.text_of(row, row.area)
 		if kind not in kinds or (needle and needle not in (address + " " + cstr(row.area)).lower()):
 			continue
 		info = {"address": address, "pincode": customer.get("pincode") or customer.get("deli_pincode"),
-				"city": customer.get("city") or customer.get("deli_city")}
+				"city": customer.get("city") or customer.get("deli_city"),
+				"links": _maps_links(row.permanent_address, customer.get("custom_gps_location"))}
+		gps = gps_by_order.get(row.sales_order) or gps_by_customer.get(row.customer)
+		saved = _saved_place(customer)
+		plus = plus_code_in(address, reference=office)
+		known = (gps and (*gps, "gps")) or (saved and (*saved, "exact")) or (plus and (*plus, "pluscode")) or None
 		found.append({
 			"id": row.id, "kind": kind, "state": row.state, "stage": _stage(row), "assign_by": row.assign_by,
 			"assignable": not row.started, "started": row.started,
@@ -245,7 +287,7 @@ def _jobs(date_from=None, date_to=None, kinds=None, area=None, ids=None):
 			"address": address, "date": str(row.date) if row.date else None,
 			"technician_id": row.technician_id, "technician_name": cstr(row.technician_name).strip() or None,
 			"technician_response": row.technician_response if row.visit else None,
-			"saved_place": _saved_place(customer), "candidates": candidates(info),
+			"known": known, "candidates": candidates(info),
 		})
 
 	_place(found)
@@ -259,7 +301,8 @@ def jobs(date_from=None, date_to=None, kinds=None, area=None):
 
 	* `jobs`: one per job -- `id` (`order:<SO>`, `pickup:<SO>` or `visit:<visit>`), `kind`, `state`, `stage`,
 	  `assign_by`, `assignable`, the order, the patient (`patient_name`, `mobile`, `address`), `date`, the
-	  technician on it, and its place: `lat`, `lng`, `precision` (exact, address, area, pincode, city or None),
+	  technician on it, and its place: `lat`, `lng`, `precision` (where it came from: gps, exact, pluscode, link,
+	  address, area, pincode, city, or None),
 	  `approximate`, `needs_lookup`.
 	* `technicians`: every technician with an app login, with their last known position.
 	* `office`: NHK's office, where every distance is measured from (`distance.office_location`).
@@ -286,6 +329,9 @@ def jobs(date_from=None, date_to=None, kinds=None, area=None):
 CACHE_DOCTYPE = "Geocode Cache"
 
 Candidate = namedtuple("Candidate", "precision query")
+
+#: Precisions known without any lookup: the job never waits for "Locate missing".
+KNOWN = ("gps", "exact", "pluscode")
 
 #: Precisions that put the pin near, not at, the patient's door.
 APPROXIMATE = ("area", "pincode", "city")
@@ -324,7 +370,7 @@ def candidates(info):
 		words = _CITY.findall(text)
 		city = CITY_WORDS[words[-1].lower()] if words else ""
 
-	out = []
+	out = [Candidate("link", url) for url in info.get("links") or ()]
 	if parts:
 		out.append(Candidate("address", ", ".join(parts)))
 	core = _without_trailing(bare, REGION_WORDS)
@@ -358,6 +404,84 @@ def cache_key(query):
 	return hashlib.sha1(_clean(query).lower().encode()).hexdigest()
 
 
+# -- Plus Codes (Open Location Code) and Maps URLs, read here without any lookup ----------------------------
+
+_OLC = "23456789CFGHJMPQRVWX"
+_OLC_PAIRS = (20.0, 1.0, 0.05, 0.0025, 0.000125)
+_PLUS = re.compile(r"(?<![0-9A-Z])((?:[%s]{2}){2,4}\+[%s]{2,3})(?![0-9A-Z])" % (_OLC, _OLC), re.I)
+
+
+def encode_plus_code(lat, lng):
+	"""The 10-digit Plus Code of (lat, lng), e.g. "7J4VXX5V+3J"."""
+	lat, lng = min(max(flt(lat), -90), 89.9999999) + 90, (flt(lng) + 180) % 360
+	digits = ""
+	for size in _OLC_PAIRS:
+		a, b = int(lat // size), int(lng // size)
+		digits += _OLC[a] + _OLC[b]
+		lat, lng = lat - a * size, lng - b * size
+	return digits[:8] + "+" + digits[8:]
+
+
+def decode_plus_code(code, reference=None):
+	"""The centre (lat, lng) of a Plus Code, or None. A short code ("VHJC+W8R") needs `reference`, a nearby
+	(lat, lng): the nearest place with that code is taken, as Google does."""
+	code = cstr(code).strip().upper()
+	if not _PLUS.fullmatch(code):
+		return None
+	head, tail = code.split("+")
+	padding = 8 - len(head)
+	if padding:
+		if not reference:
+			return None
+		head = encode_plus_code(*reference)[:padding] + head
+	digits = head + tail
+	pairs, grid = digits[:10], digits[10:]
+	lat, lng = -90.0, -180.0
+	for i in range(0, len(pairs), 2):
+		size = _OLC_PAIRS[i // 2]
+		lat, lng = lat + _OLC.index(pairs[i]) * size, lng + _OLC.index(pairs[i + 1]) * size
+	lat_size = lng_size = _OLC_PAIRS[len(pairs) // 2 - 1]
+	for char in grid:
+		lat_size, lng_size = lat_size / 5, lng_size / 4
+		row, col = divmod(_OLC.index(char), 4)
+		lat, lng = lat + row * lat_size, lng + col * lng_size
+	lat, lng = lat + lat_size / 2, lng + lng_size / 2
+	if padding:
+		span = 20.0 ** (2 - padding / 2)
+		for axis, ref in ((0, reference[0]), (1, reference[1])):
+			value = (lat, lng)[axis]
+			if value > ref + span / 2:
+				value -= span
+			elif value < ref - span / 2:
+				value += span
+			lat, lng = (value, lng) if axis == 0 else (lat, value)
+	return round(lat, 7), round(lng, 7)
+
+
+def plus_code_in(text, reference=None):
+	"""The place of the first Plus Code in `text` that decodes to a place in India, or None."""
+	for match in _PLUS.finditer(cstr(text)):
+		point = decode_plus_code(match.group(1), reference=reference or office_location())
+		if point and _in_india(*point):
+			return point
+	return None
+
+
+#: Coordinates in a Google Maps URL, most exact first: the place's own pin, the map's centre, a query.
+_URL_POINTS = (re.compile(r"!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)"), re.compile(r"@(-?\d+\.\d+),(-?\d+\.\d+)"),
+			   re.compile(r"(-?\d{1,2}\.\d+),\s*\+?\s*(-?\d{1,3}\.\d+)"))
+
+
+def coordinates_in_url(url):
+	"""(lat, lng) read from a Google Maps URL -- coordinates or a Plus Code in it -- or None."""
+	text = unquote(unquote(cstr(url)))
+	for pattern in _URL_POINTS:
+		match = pattern.search(text)
+		if match and _point(match.group(1), match.group(2)):
+			return _point(match.group(1), match.group(2))
+	return plus_code_in(text)
+
+
 def _cached(queries):
 	"""The cache rows for `queries`, by `cache_key`: two spellings of one text share a row."""
 	keys = list({cache_key(q) for q in queries})
@@ -373,11 +497,11 @@ def _place(jobs):
 	`needs_lookup` is set while a better candidate than the one used has not been looked up yet."""
 	cache = _cached({c.query for job in jobs for c in job["candidates"]})
 	for job in jobs:
-		saved, cands = job.pop("saved_place"), job.pop("candidates")
+		known, cands = job.pop("known"), job.pop("candidates")
 		job["candidates"] = [list(c) for c in cands]
 		job.update(lat=None, lng=None, precision=None, approximate=False, needs_lookup=False)
-		if saved:
-			job.update(lat=saved[0], lng=saved[1], precision="exact")
+		if known:
+			job.update(lat=known[0], lng=known[1], precision=known[2])
 			continue
 		for c in cands:
 			row = cache.get(cache_key(c.query))
@@ -432,11 +556,24 @@ def _sleep(seconds):
 	time.sleep(seconds)
 
 
+def _follow_link(url):
+	"""Where a Google Maps link leads: the final URL after its redirects, or None. Tests replace it."""
+	response = requests.get(url, headers={"User-Agent": USER_AGENT}, timeout=15, allow_redirects=True, stream=True)
+	response.close()
+	return response.url
+
+
 def _look_up(candidate):
-	"""Ask Nominatim once and keep the answer, found or not. Returns the cache row."""
-	_url, params, _headers = nominatim_request(candidate)
-	answer = _call_nominatim(params) or []
-	best = answer[0] if answer else {}
+	"""Look one candidate up once -- Nominatim, or where a Maps link leads -- and keep the answer, found or not.
+	Returns the cache row."""
+	if candidate.precision == "link":
+		final = _follow_link(candidate.query)
+		point = coordinates_in_url(final) or coordinates_in_url(candidate.query)
+		best = {"lat": point[0], "lon": point[1], "display_name": final} if point else {}
+	else:
+		_url, params, _headers = nominatim_request(candidate)
+		answer = _call_nominatim(params) or []
+		best = answer[0] if answer else {}
 	office = office_location()
 	if best and office and straight_line_km(office, (flt(best.get("lat")), flt(best.get("lon")))) > MAX_KM_FROM_OFFICE:
 		best = {**best, "display_name": "%s (%s)" % (best.get("display_name") or "", _("too far from the office")),
@@ -445,7 +582,7 @@ def _look_up(candidate):
 		"doctype": CACHE_DOCTYPE, "query_key": cache_key(candidate.query), "query": candidate.query,
 		"match_level": candidate.precision, "found": 1 if best and not best.get("too_far") else 0,
 		"latitude": flt(best.get("lat")) if best else None, "longitude": flt(best.get("lon")) if best else None,
-		"display_name": best.get("display_name"), "looked_up_at": now_datetime(),
+		"display_name": cstr(best.get("display_name"))[:1000] or None, "looked_up_at": now_datetime(),
 	}).insert(ignore_permissions=True, ignore_if_duplicate=True)
 	frappe.db.commit()
 	return row
@@ -460,7 +597,7 @@ def locate(jobs, max_lookups=MAX_LOOKUPS_PER_RUN, progress=None):
 	"""
 	summary = {"jobs": len(jobs), "done": 0, "located": 0, "lookups": 0, "stopped_at_cap": False, "error": None}
 	for job in jobs:
-		if job.get("precision") == "exact":
+		if job.get("precision") in KNOWN:
 			summary["done"] += 1
 			continue
 		located = False
@@ -479,8 +616,8 @@ def locate(jobs, max_lookups=MAX_LOOKUPS_PER_RUN, progress=None):
 				except Exception:
 					# Not cached: a request that failed is asked again next time. Stop: Nominatim may be
 					# refusing us, and hammering it would break its policy.
-					frappe.log_error(title="Technician Planner: Nominatim lookup failed", message=frappe.get_traceback())
-					summary["error"] = _("OpenStreetMap did not answer. Try again later.")
+					frappe.log_error(title="Technician Planner: lookup failed", message=frappe.get_traceback())
+					summary["error"] = _("A lookup failed (see the Error Log). Try again later.")
 					return summary
 			if row.found:
 				located = True

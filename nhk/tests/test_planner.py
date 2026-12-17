@@ -85,9 +85,19 @@ def _waiting_first_technician(order_type):
 		order = frappe.get_doc("Sales Order", name)
 		order.has_undelivered_item = ops._has_undelivered_item(name)
 		if not ops._why_not_assign_technician(order) and not frappe.db.exists(
-				"Technician Visit Entry", {"sales_order_id": name, "status": "Assigned"}):
+				"Technician Visit Entry", {"sales_order_id": name, "status": "Assigned"}) and not _has_visit_gps(order):
 			return name
 	raise AssertionError("no %s order waiting for a technician on this site" % order_type)
+
+
+def _has_visit_gps(order):
+	"""Whether a technician's GPS from an earlier visit would place this patient (it comes before every other
+	source), so the tests about the other sources use orders without one."""
+	return bool(frappe.db.sql("""select 1 from `tabTechnician Visit Entry` v
+		left join `tabSales Order` so on so.name = v.sales_order_id
+		where (v.sales_order_id = %(so)s or v.patient_id = %(c)s or so.customer = %(c)s)
+			and (ifnull(v.start_latitude, 0) != 0 or ifnull(v.complete_latitude, 0) != 0) limit 1""",
+		{"so": order.name, "c": order.customer}))
 
 
 def _approved_rental(cleanup):
@@ -150,10 +160,11 @@ def _place_customer(cleanup, customer, lat=None, lng=None, permanent_address=Non
 	}, update_modified=False)
 
 
-def _clear_order_address(cleanup, so):
+def _clear_order_address(cleanup, so, address=None):
+	"""The order's address is `address` alone (the planner reads the order's, as `addresses.for_order` does)."""
 	for field in ("permanent_address", "permanent_address_link", "delivery_address"):
 		cleanup.restore("Sales Order", so, field)
-	frappe.db.set_value("Sales Order", so, {"permanent_address": None, "permanent_address_link": None,
+	frappe.db.set_value("Sales Order", so, {"permanent_address": address, "permanent_address_link": None,
 											"delivery_address": None}, update_modified=False)
 
 
@@ -170,13 +181,18 @@ def _forget_cache(cleanup, queries):
 
 @contextmanager
 def _fake_nominatim(answers):
-	"""Replace the one function that reaches Nominatim. `answers` maps a query text to (lat, lng) or None.
+	"""Replace the functions that reach the network. `answers` maps a query text to (lat, lng) or None, and a
+	Maps link to the URL it leads to.
 
-	Yields the list of queries asked, in order; sleeping is recorded, not done."""
+	Yields the list of queries and links asked, in order; sleeping is recorded, not done."""
 	from nhk.api import planner
 
 	asked, slept = [], []
-	call, sleep = planner._call_nominatim, planner._sleep
+	call, sleep, follow = planner._call_nominatim, planner._sleep, planner._follow_link
+
+	def fake_follow(url):
+		asked.append(url)
+		return answers.get(url)
 
 	def fake(params):
 		query = params.get("q") or params.get("postalcode") or params.get("city")
@@ -184,11 +200,11 @@ def _fake_nominatim(answers):
 		found = answers.get(query)
 		return [{"lat": str(found[0]), "lon": str(found[1]), "display_name": query}] if found else []
 
-	planner._call_nominatim, planner._sleep = fake, slept.append
+	planner._call_nominatim, planner._sleep, planner._follow_link = fake, slept.append, fake_follow
 	try:
 		yield asked, slept
 	finally:
-		planner._call_nominatim, planner._sleep = call, sleep
+		planner._call_nominatim, planner._sleep, planner._follow_link = call, sleep, follow
 
 
 # --------------------------------------------------------------------------
@@ -269,8 +285,8 @@ def test_the_date_kind_and_area_filters(cleanup):
 	so = _waiting_first_technician("Sales")
 	day = str(frappe.db.get_value("Sales Order", so, "transaction_date"))
 	customer = _customer_of(so)
-	_clear_order_address(cleanup, so)
-	_place_customer(cleanup, customer, permanent_address="12 Test Lane, Koramangala, Bangalore 560034")
+	_place_customer(cleanup, customer)
+	_clear_order_address(cleanup, so, "12 Test Lane, Koramangala, Bangalore 560034")
 
 	assert _job("order:" + so, date_from=day, date_to=day)
 	assert not _job("order:" + so, date_from=str(add_days(day, 1)), date_to=str(add_days(day, 9)))
@@ -317,8 +333,8 @@ def test_saved_coordinates_outside_india_are_not_used(cleanup):
 def test_an_address_not_looked_up_yet_has_no_location_and_the_list_never_calls_nominatim(cleanup):
 	so = _waiting_first_technician("Sales")
 	address = "77 Never Looked Up Road, Testpura, Bangalore 560999"
-	_clear_order_address(cleanup, so)
-	_place_customer(cleanup, _customer_of(so), permanent_address=address)
+	_place_customer(cleanup, _customer_of(so))
+	_clear_order_address(cleanup, so, address)
 	from nhk.api import planner
 
 	_forget_cache(cleanup, [c.query for c in planner.candidates({"address": address})])
@@ -353,8 +369,8 @@ def test_locate_falls_back_to_the_pin_code_and_marks_the_pin_approximate(cleanup
 
 	so = _waiting_first_technician("Sales")
 	address = "Flat 9, Unknown Apartments, 560034"
-	_clear_order_address(cleanup, so)
-	_place_customer(cleanup, _customer_of(so), permanent_address=address)
+	_place_customer(cleanup, _customer_of(so))
+	_clear_order_address(cleanup, so, address)
 	_forget_cache(cleanup, [c.query for c in planner.candidates({"address": address})])
 
 	with _fake_nominatim({"560034": (12.9352, 77.6245)}) as (asked, _slept):
@@ -370,8 +386,8 @@ def test_an_address_is_never_looked_up_twice_even_when_it_was_not_found(cleanup)
 
 	so = _waiting_first_technician("Sales")
 	address = "Nowhere House, 560001"
-	_clear_order_address(cleanup, so)
-	_place_customer(cleanup, _customer_of(so), permanent_address=address)
+	_place_customer(cleanup, _customer_of(so))
+	_clear_order_address(cleanup, so, address)
 	_forget_cache(cleanup, [c.query for c in planner.candidates({"address": address})])
 
 	with _fake_nominatim({"Bengaluru": (12.97, 77.59)}) as (asked, _slept):
@@ -389,8 +405,8 @@ def test_locate_waits_a_second_between_requests(cleanup):
 
 	so = _waiting_first_technician("Sales")
 	address = "Slow Street, Slowpura, 560002"
-	_clear_order_address(cleanup, so)
-	_place_customer(cleanup, _customer_of(so), permanent_address=address)
+	_place_customer(cleanup, _customer_of(so))
+	_clear_order_address(cleanup, so, address)
 	_forget_cache(cleanup, [c.query for c in planner.candidates({"address": address})])
 
 	with _fake_nominatim({}) as (asked, slept):
@@ -405,8 +421,8 @@ def test_locate_stops_at_its_cap(cleanup):
 
 	so = _waiting_first_technician("Sales")
 	address = "Capped Road, Cappura, Bangalore 560003"
-	_clear_order_address(cleanup, so)
-	_place_customer(cleanup, _customer_of(so), permanent_address=address)
+	_place_customer(cleanup, _customer_of(so))
+	_clear_order_address(cleanup, so, address)
 	_forget_cache(cleanup, [c.query for c in planner.candidates({"address": address})])
 
 	with _fake_nominatim({}) as (asked, _slept):
@@ -644,13 +660,13 @@ def test_a_migrate_installs_the_page_and_the_cache(cleanup):
 def test_two_spellings_of_one_address_share_one_cache_row_and_both_get_the_pin(cleanup):
 	from nhk.api import planner
 
-	jobs = [{"precision": None, "candidates": [["address", "1 Same Street, Samepura"]], "saved_place": None},
-			{"precision": None, "candidates": [["address", "1 SAME STREET,  SAMEPURA"]], "saved_place": None}]
+	jobs = [{"precision": None, "candidates": [["address", "1 Same Street, Samepura"]], "known": None},
+			{"precision": None, "candidates": [["address", "1 SAME STREET,  SAMEPURA"]], "known": None}]
 	_forget_cache(cleanup, ["1 Same Street, Samepura"])
 	with _fake_nominatim({"1 Same Street, Samepura": (12.91, 77.61)}) as (asked, _slept):
 		planner.locate(jobs)
 	assert asked == ["1 Same Street, Samepura"], asked
-	placed = [{"saved_place": None, "candidates": [planner.Candidate(*c) for c in j["candidates"]]} for j in jobs]
+	placed = [{"known": None, "candidates": [planner.Candidate(*c) for c in j["candidates"]]} for j in jobs]
 	planner._place(placed)
 	assert [(p["lat"], p["precision"]) for p in placed] == [(12.91, "address"), (12.91, "address")], placed
 
@@ -687,3 +703,95 @@ def test_a_repeated_or_malformed_id_is_one_refusal_not_a_second_visit(cleanup):
 	assert [r["id"] for r in results] == ["order:" + so, "nonsense"], results
 	assert results[0]["ok"] and not results[1]["ok"], results
 	assert len(visits) == 1, visits
+
+
+# --------------------------------------------------------------------------
+# more sources: visit GPS, Plus Codes, Maps links (Lily, 18 Dec)
+# --------------------------------------------------------------------------
+
+def _done_visit(cleanup, so, lat, lng, field="complete"):
+	"""A finished visit on `so` with the technician's GPS at the patient's home."""
+	doc = frappe.get_doc({"doctype": "Technician Visit Entry", "technician_id": ASSIGNEE, "sales_order_id": so,
+						  "patient_id": _customer_of(so), "type": "Delivery", "status": "Delivered",
+						  "technician_category": "Order", "kilometers": 5, "technician_response": "Accepted",
+						  "%s_latitude" % field: lat, "%s_longitude" % field: lng}).insert(ignore_permissions=True)
+	cleanup.add("Technician Visit Entry", doc.name)
+	for tech in (ASSIGNEE, OTHER):
+		cleanup.restore_after_delete("Technician Details", tech, "total_amount_settled")
+	return doc.name
+
+
+def test_a_technicians_gps_at_an_earlier_visit_comes_first(cleanup):
+	so = _ready_for_pickup(cleanup)
+	_place_customer(cleanup, _customer_of(so), lat="12.9716", lng="77.5946")
+	_done_visit(cleanup, so, 12.9001, 77.6101, field="start")
+	job = _job("pickup:" + so)
+	assert (job["lat"], job["lng"], job["precision"], job["approximate"]) == (12.9001, 77.6101, "gps", False), job
+
+
+def test_the_latest_visit_gps_of_the_same_patient_places_a_new_order(cleanup):
+	so = _waiting_first_technician("Sales")
+	older = _running_order()
+	customer = frappe.db.get_value("Sales Order", older, "customer")
+	cleanup.restore("Sales Order", so, "customer")
+	frappe.db.set_value("Sales Order", so, "customer", customer, update_modified=False)
+	_place_customer(cleanup, customer)
+	_done_visit(cleanup, older, 12.95, 77.65)
+	job = _job("order:" + so)
+	assert job["precision"] == "gps" and (job["lat"], job["lng"]) != (None, None), job
+
+
+def test_plus_codes_decode_full_and_short(cleanup):
+	from nhk.api import planner
+
+	lat, lng = 12.9716, 77.5946
+	full = planner.encode_plus_code(lat, lng)
+	assert full.startswith("7J4V") and full[8] == "+", full
+	back = planner.decode_plus_code(full)
+	assert abs(back[0] - lat) < 0.0002 and abs(back[1] - lng) < 0.0002, back
+	short = full[4:]
+	near = planner.decode_plus_code(short, reference=(12.8010, 77.6958))
+	assert abs(near[0] - lat) < 0.0002 and abs(near[1] - lng) < 0.0002, (short, near)
+	assert planner.decode_plus_code("not a code") is None
+
+
+def test_a_plus_code_in_the_address_places_the_pin_without_any_lookup(cleanup):
+	from nhk.api import planner
+
+	so = _waiting_first_technician("Sales")
+	code = planner.encode_plus_code(12.9352, 77.6245)[4:]
+	_place_customer(cleanup, _customer_of(so))
+	_clear_order_address(cleanup, so, "%s, Koramangala, Bengaluru" % code)
+	with _fake_nominatim({}) as (asked, _slept):
+		job = _job("order:" + so)
+	assert asked == [] and job["precision"] == "pluscode" and not job["approximate"], job
+	assert abs(job["lat"] - 12.9352) < 0.0002 and abs(job["lng"] - 77.6245) < 0.0002, job
+
+
+def test_a_maps_link_is_followed_once_and_its_coordinates_place_the_pin(cleanup):
+	from nhk.api import planner
+
+	so = _waiting_first_technician("Sales")
+	link = "https://maps.app.goo.gl/V3TestPlannerLink1"
+	_place_customer(cleanup, _customer_of(so))
+	_clear_order_address(cleanup, so, "%s\nFlat 2, Nowhere Street, 560111" % link)
+	_forget_cache(cleanup, [link] + [c.query for c in planner.candidates({"address": "Flat 2, Nowhere Street, 560111"})])
+	answers = {link: "https://www.google.com/maps/place/Somewhere/@12.97,77.59,17z/data=!3d12.9712!4d77.5946"}
+	with _fake_nominatim(answers) as (asked, _slept):
+		planner.locate([_job("order:" + so)])
+		planner.locate([_job("order:" + so)])
+	assert asked == [link], asked
+	job = _job("order:" + so)
+	assert (job["lat"], job["lng"], job["precision"], job["approximate"]) == (12.9712, 77.5946, "link", False), job
+
+
+def test_coordinates_are_read_from_every_shape_of_maps_url(cleanup):
+	from nhk.api import planner
+
+	assert planner.coordinates_in_url("https://www.google.com/maps/@12.91,77.62,15z") == (12.91, 77.62)
+	assert planner.coordinates_in_url("https://maps.google.com/?q=12.93,77.61") == (12.93, 77.61)
+	assert planner.coordinates_in_url("https://www.google.com/maps/search/12.94,+77.63?entry=tts") == (12.94, 77.63)
+	code = planner.encode_plus_code(12.9352, 77.6245)
+	found = planner.coordinates_in_url("https://www.google.com/maps/place/%s" % code.replace("+", "%2B"))
+	assert found and abs(found[0] - 12.9352) < 0.0002, found
+	assert planner.coordinates_in_url("https://www.google.com/maps/place/Some+Shop") is None

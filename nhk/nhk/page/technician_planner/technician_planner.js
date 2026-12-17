@@ -253,19 +253,22 @@ nhk.TechnicianPlanner = class TechnicianPlanner {
 			[__("Mobile"), esc(job.mobile || "")],
 			[__("Date"), job.date ? frappe.datetime.str_to_user(job.date) : ""],
 			[__("Technician"), esc(job.technician_name || "")],
+			[__("Location"), job.approximate
+				? `<span class="nhk-tp-approx">${__("approximate")}: ${this.precision_label(job.precision)}</span>`
+				: this.precision_label(job.precision)],
 			[__("Address"), esc(job.address || "").replace(/\n/g, "<br>")],
 		].filter(([, value]) => value);
-		const approx = job.approximate
-			? `<div class="nhk-tp-approx">${__("Approximate: placed by {0}", [this.precision_label(job.precision)])}</div>`
-			: "";
-		return `<div class="nhk-tp-popup"><b>${esc(job.patient_name || job.customer || "")}</b>${approx}
+		return `<div class="nhk-tp-popup"><b>${esc(job.patient_name || job.customer || "")}</b>
 			${rows.map(([k, v]) => `<div><span class="text-muted">${k}:</span> ${v}</div>`).join("")}</div>`;
 	}
 
 	precision_label(precision) {
+		// Where the pin came from, best first (`nhk.api.planner`).
 		return {
-			exact: __("saved location"), address: __("address"), area: __("locality"),
-			pincode: __("PIN code"), city: __("city"),
+			gps: __("exact (technician's GPS at an earlier visit)"), exact: __("exact (saved on the patient)"),
+			pluscode: __("Plus Code in the address"), link: __("Google Maps link"),
+			address: __("address, found on OpenStreetMap"), area: __("locality, found on OpenStreetMap"),
+			pincode: __("PIN code centre"), city: __("city centre"),
 		}[precision] || precision;
 	}
 
