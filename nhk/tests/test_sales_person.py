@@ -1144,6 +1144,236 @@ def test_a_new_order_from_a_desk_order_takes_the_patient_from_the_order_and_its_
 	assert new.custom_of_delivery_address == old.delivery_address == "1 Test Street", new.custom_of_delivery_address
 
 
+# --------------------------------------------------------------------------
+# the Sales Person picks the doctor (V3 ticket 26)
+# --------------------------------------------------------------------------
+
+REFERRER_FIELDS = ("custom_referrer", "custom_referrer_name", "custom_referrer_hospital")
+
+
+def _doctor(cleanup, name, status="Active", hospital=None, hospital_text=None, mobile=None):
+	"""A test doctor in the Referrer master; the clean-up deletes it."""
+	doc = frappe.get_doc({"doctype": "Referrer", "doctor_name": name, "status": status, "hospital": hospital,
+		"hospital_name": hospital_text, "mobile_number": mobile or _mobile(), "speciality": "Pulmonology"}).insert(
+		ignore_permissions=True)
+	cleanup.add("Referrer", doc.name)
+	return doc.name
+
+
+def _hospital(cleanup):
+	"""A test Hospital; the clean-up deletes it."""
+	doc = frappe.get_doc({"doctype": "Hospital", "name1": "Test Hospital %s" % uuid.uuid4().hex[:8]}).insert(
+		ignore_permissions=True)
+	cleanup.add("Hospital", doc.name)
+	return doc.name
+
+
+def _as_the_desk_fills(order, doctor):
+	"""The Referrer fields a desk save of `order` with Referrer `doctor` would store: Frappe's own fetch."""
+	doc = frappe.get_doc("Sales Order", order)
+	doc.custom_referrer = doctor
+	doc.get_invalid_links()
+	return {f: doc.get(f) for f in REFERRER_FIELDS}
+
+
+def _referrer_of(order):
+	return frappe.db.get_value("Sales Order", order, REFERRER_FIELDS, as_dict=True)
+
+
+def _with_comments(cleanup, order):
+	for comment in _comments_on(order):
+		if ("Comment", comment) not in cleanup._records:
+			cleanup.add("Comment", comment)
+
+
+def test_doctors_finds_doctors_by_name_mobile_hospital_or_id_with_their_hospital(cleanup):
+	from nhk.api import sales_person
+
+	mine = _sales_users(1)[0]
+	tag = uuid.uuid4().hex[:8]
+	hospital = _hospital(cleanup)
+	mobile = _mobile()
+	linked = _doctor(cleanup, "Dr Linked %s" % tag, hospital=hospital, hospital_text="Old Clinic %s" % tag,
+		mobile=mobile)
+	typed = _doctor(cleanup, "  Dr Typed %s" % tag, hospital_text="Typed Clinic %s" % tag)
+	# The status is not a filter: Operations link Inactive doctors on new orders every week (evidence/26).
+	inactive = _doctor(cleanup, "Dr Inactive %s" % tag, status="Inactive")
+
+	page = _as(mine, sales_person.doctors, tag)
+	assert [r["id"] for r in page["rows"]] == [inactive, linked, typed], page
+	assert page["next_start"] is None, page
+	by_id = {r["id"]: r for r in page["rows"]}
+	assert by_id[linked] == {"id": linked, "doctor_name": "Dr Linked %s" % tag, "hospital": hospital,
+		"hospital_text": "Old Clinic %s" % tag, "speciality": "Pulmonology", "status": "Active"}, by_id[linked]
+	# The name as a person reads it, and the free-text hospital when no Hospital is linked.
+	assert (by_id[typed]["doctor_name"], by_id[typed]["hospital"], by_id[typed]["hospital_text"]) == (
+		"Dr Typed %s" % tag, None, "Typed Clinic %s" % tag), by_id[typed]
+	assert by_id[inactive]["status"] == "Inactive"
+	# Nothing confidential: no commission, balance or the doctor's own phone.
+	assert not {"mobile_number", "balance", "sales_commision", "rental_commision"} & set(by_id[linked])
+
+	def found(search):
+		return [r["id"] for r in _as(mine, sales_person.doctors, search)["rows"]]
+
+	assert found("+91 " + mobile[:5] + " " + mobile[5:]) == [linked]
+	assert found(hospital) == [linked] and found("old clinic " + tag) == [linked]
+	assert found("Typed Clinic " + tag) == [typed]
+	# An ID's digits may also be in someone's mobile number.
+	assert linked in found(linked)
+	assert found("dr linked " + tag.upper()) == [linked]
+	# `%` and `_` are text, not wildcards.
+	assert found("%" + tag) == [] and found("Dr_Linked " + tag) == []
+
+
+def test_doctors_pages_by_start_and_limit(cleanup):
+	from nhk.api import sales_person
+
+	mine = _sales_users(1)[0]
+	tag = uuid.uuid4().hex[:8]
+	ids = [_doctor(cleanup, "Dr Page %s %s" % (tag, n)) for n in range(5)]
+
+	first = _as(mine, sales_person.doctors, tag, limit=2)
+	assert [r["id"] for r in first["rows"]] == ids[:2] and first["next_start"] == 2, first
+	second = _as(mine, sales_person.doctors, tag, limit=2, start=first["next_start"])
+	assert [r["id"] for r in second["rows"]] == ids[2:4] and second["next_start"] == 4, second
+	last = _as(mine, sales_person.doctors, tag, limit=2, start=4)
+	assert [r["id"] for r in last["rows"]] == ids[4:] and last["next_start"] is None, last
+	# No search lists every doctor, a page at a time; the limit is capped.
+	everyone = _as(mine, sales_person.doctors, limit=1000)
+	assert len(everyone["rows"]) == sales_person.MAX_DOCTORS and everyone["next_start"] == sales_person.MAX_DOCTORS
+	assert len(_as(mine, sales_person.doctors)["rows"]) == sales_person.DEFAULT_DOCTORS
+
+
+def test_a_sales_person_sets_the_doctor_of_their_draft_as_the_desk_would(cleanup):
+	from nhk.api import sales_person
+
+	mine = _sales_users(1)[0]
+	hospital = _hospital(cleanup)
+	first = _doctor(cleanup, "Dr First %s" % uuid.uuid4().hex[:6], hospital=hospital)
+	second = _doctor(cleanup, "Dr Second %s" % uuid.uuid4().hex[:6], hospital_text="Only Typed Hospital")
+	name = _submit(cleanup, mine)
+	typed = frappe.db.get_value("Sales Order", name, "custom_of_doctor")
+
+	done = _as(mine, sales_person.set_doctor, name, first)
+	_with_comments(cleanup, name)
+	_versions_of(cleanup, name)
+	expected = _as_the_desk_fills(name, first)
+	assert expected == {"custom_referrer": first, "custom_referrer_name": frappe.db.get_value("Referrer", first,
+		"doctor_name"), "custom_referrer_hospital": hospital}, expected
+	assert _referrer_of(name) == expected, _referrer_of(name)
+	assert done == {"changed": True, "doctor": {"id": first, "doctor_name": expected["custom_referrer_name"],
+		"hospital": hospital}}, done
+	# Still a draft, the form's typed doctor kept as the patient's answer.
+	assert frappe.db.get_value("Sales Order", name, ["docstatus", "custom_of_doctor"]) == (0, typed)
+
+	# History says who set it; the desk's version log has the change.
+	details = _as(mine, sales_person.order, name)
+	who = sales_person.current_sales_person(mine)
+	assert details["timeline"][-1]["text"] == "Doctor set to %s by %s." % (expected["custom_referrer_name"], who), \
+		details["timeline"]
+	assert details["doctor"] == done["doctor"], details["doctor"]
+	assert any(field == "custom_referrer" and new == first for v in _versions_of(cleanup, name)
+		for field, old, new in (frappe.parse_json(v.data) or {}).get("changed", []))
+
+	# Another doctor: the hospital follows the doctor, empty when the doctor has none linked.
+	_as(mine, sales_person.set_doctor, name, second)
+	_with_comments(cleanup, name)
+	_versions_of(cleanup, name)
+	assert _referrer_of(name) == _as_the_desk_fills(name, second) == {"custom_referrer": second,
+		"custom_referrer_name": frappe.db.get_value("Referrer", second, "doctor_name"),
+		"custom_referrer_hospital": None}, _referrer_of(name)
+	row = next(r for r in _as(mine, sales_person.orders, search=name)["rows"] if r.name == name)
+	assert row["doctor"] == {"id": second, "doctor_name": _referrer_of(name).custom_referrer_name,
+		"hospital": None}, row
+
+	# The same doctor again changes nothing and says nothing.
+	comments = _comments_on(name)
+	assert _as(mine, sales_person.set_doctor, name, second)["changed"] is False
+	assert _comments_on(name) == comments
+
+
+def test_an_order_without_a_doctor_carries_none(cleanup):
+	from nhk.api import sales_person
+
+	mine = _sales_users(1)[0]
+	name = _submit(cleanup, mine)
+	assert not frappe.db.get_value("Sales Order", name, "custom_referrer")
+	assert _as(mine, sales_person.order, name)["doctor"] is None
+	row = next(r for r in _as(mine, sales_person.orders, search=name)["rows"] if r.name == name)
+	assert row["doctor"] is None, row
+
+
+def test_the_doctor_is_refused_on_submitted_cancelled_and_other_peoples_orders_and_unknown_doctors(cleanup):
+	from nhk.api import sales_person
+
+	mine, theirs = _sales_users(2)
+	doctor = _doctor(cleanup, "Dr Refused %s" % uuid.uuid4().hex[:6])
+	draft, submitted, cancelled = (_submit(cleanup, mine) for _ in range(3))
+	_submitted(cleanup, submitted)
+	cleanup.restore("Sales Order", cancelled, "docstatus")
+	frappe.db.set_value("Sales Order", cancelled, "docstatus", 2, update_modified=False)
+	before = {n: (_referrer_of(n), _comments_on(n)) for n in (draft, submitted, cancelled)}
+
+	def refused(user, order, doc, error, message):
+		try:
+			_as(user, sales_person.set_doctor, order, doc)
+		except error as e:
+			frappe.clear_messages()
+			assert message in str(e), (message, str(e))
+			return
+		raise AssertionError("%s set the doctor of %s to %s" % (user, order, doc))
+
+	refused(mine, submitted, doctor, frappe.ValidationError,
+		"Sales Order %s is already submitted. Ask Operations to change its doctor." % submitted)
+	refused(mine, cancelled, doctor, frappe.ValidationError,
+		"Sales Order %s is cancelled. Its doctor cannot be changed." % cancelled)
+	refused(theirs, draft, doctor, frappe.PermissionError, "Sales Order %s is not one of yours." % draft)
+	refused(mine, draft, "DOC-NO-SUCH-DOCTOR", frappe.DoesNotExistError, "Doctor DOC-NO-SUCH-DOCTOR not found.")
+	refused(mine, draft, "  ", frappe.ValidationError, "Choose a doctor.")
+	for user in (office_only(), technician_only(), "Guest"):
+		refused(user, draft, doctor, frappe.PermissionError, "")
+	assert {n: (_referrer_of(n), _comments_on(n)) for n in (draft, submitted, cancelled)} == before
+
+
+def test_a_new_order_can_take_another_doctor_than_the_one_it_copies(cleanup):
+	from nhk.api import sales_person
+
+	mine = _sales_users(1)[0]
+	hospital = _hospital(cleanup)
+	old_doctor = _doctor(cleanup, "Dr Old %s" % uuid.uuid4().hex[:6])
+	new_doctor = _doctor(cleanup, "Dr New %s" % uuid.uuid4().hex[:6], hospital=hospital)
+	source = _submit(cleanup, mine)
+	_as(mine, sales_person.set_doctor, source, old_doctor)
+	_with_comments(cleanup, source)
+	_versions_of(cleanup, source)
+	kept = _referrer_of(source)
+
+	copied = _new_order(cleanup, mine, source, kind="Purchase", purchase=["Bipap"])
+	assert _referrer_of(copied) == kept, _referrer_of(copied)
+
+	name = _as(mine, sales_person.new_order_from, source, {"kind": "Purchase", "purchase": ["Bipap"]}, doctor=new_doctor)["name"]
+	cleanup.add("Sales Order", name)
+	_with_comments(cleanup, name)
+	_with_comments(cleanup, source)
+	new = frappe.get_doc("Sales Order", name)
+	assert _referrer_of(name) == {"custom_referrer": new_doctor, "custom_referrer_name": frappe.db.get_value(
+		"Referrer", new_doctor, "doctor_name"), "custom_referrer_hospital": hospital}, _referrer_of(name)
+	# The doctor answer names the doctor chosen, not the copied one.
+	assert new.custom_of_doctor == "%s, %s" % (_referrer_of(name).custom_referrer_name, hospital), new.custom_of_doctor
+	assert _referrer_of(source) == kept
+
+	# An unknown doctor makes nothing.
+	customer = frappe.db.get_value("Sales Order", source, "customer")
+	before = _orders_of(customer)
+	try:
+		_as(mine, sales_person.new_order_from, source, {"kind": "Purchase", "purchase": ["Bipap"]}, doctor="DOC-NO-SUCH")
+	except frappe.DoesNotExistError:
+		pass
+	else:
+		raise AssertionError("made an order with an unknown doctor")
+	assert _orders_of(customer) == before
+
+
 if __name__ == "__main__":
 	import harness
 	raise SystemExit(harness.run(sys.modules[__name__]))

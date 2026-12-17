@@ -24,7 +24,18 @@ import frappe
 from frappe import _
 from frappe.utils import cint, cstr, escape_html, flt, formatdate, getdate, today
 
-from nhk.api.order_form import SLEEP_STUDY, SLEEP_STUDY_ANSWERS, choices, draft_from_order, links_of
+from nhk.api.order_form import (
+	REFERRER,
+	REFERRER_FIELD,
+	REFERRER_HOSPITAL,
+	REFERRER_NAME,
+	SLEEP_STUDY,
+	SLEEP_STUDY_ANSWERS,
+	choices,
+	draft_from_order,
+	links_of,
+	referrer_values,
+)
 from nhk.api.revenue import kinds_of, month_key, parse_month, sales_person_rows
 from nhk.api.visits import TECHNICIAN_MOBILE_SQL
 
@@ -72,10 +83,15 @@ STAGES = (
 	)),
 )
 
-#: The columns of a row in `orders`.
+#: The columns of a row in `orders`. The Referrer fields become the row's `doctor` (`_doctor_of`).
 _LIST_FIELDS = """so.name, so.customer, so.customer_name, so.customer_mobile_no, so.order_type, so.status,
 	so.docstatus, so.transaction_date, so.delivery_date, so.custom_of_kind, so.custom_of_products,
-	so.custom_of_doctor, so.creation, so.modified"""
+	so.custom_of_doctor, so.custom_referrer, so.custom_referrer_name, so.custom_referrer_hospital, so.creation,
+	so.modified"""
+
+#: `doctors` pages.
+DEFAULT_DOCTORS = 20
+MAX_DOCTORS = 100
 
 
 class NotASalesPerson(frappe.PermissionError):
@@ -205,17 +221,23 @@ def _scope(sales_person, stage=None, search="", include_cancelled=False):
 		clauses.append("so.status in %(statuses)s")
 		values["statuses"] = list(statuses)
 	if search:
-		matches = ["so.name like %(like)s", "so.customer_name like %(like)s"]
-		# `%` and `_` typed into the search are text, not wildcards.
-		literal = search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-		values["like"] = "%" + literal + "%"
-		digits = re.sub(r"\D", "", search)
-		if len(digits) >= 4:
-			# The last ten digits: a number typed with +91 still matches one stored without it.
-			matches.append("replace(replace(so.customer_mobile_no, ' ', ''), '-', '') like %(digits)s")
-			values["digits"] = "%" + digits[-10:] + "%"
-		clauses.append("(" + " or ".join(matches) + ")")
+		clauses.append(_search_clause(search, ("so.name", "so.customer_name"), "so.customer_mobile_no", values))
 	return " and ".join(clauses), values
+
+
+def _search_clause(search, columns, mobile_column, values):
+	"""`(… or …)`: any of `columns` contains `search`, or `mobile_column` holds the number typed in it.
+	Adds the clause's values to `values`."""
+	# `%` and `_` typed into the search are text, not wildcards.
+	literal = search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+	values["like"] = "%" + literal + "%"
+	matches = [f"{column} like %(like)s" for column in columns]
+	digits = re.sub(r"\D", "", search)
+	if len(digits) >= 4:
+		# The last ten digits: a number typed with +91 still matches one stored without it.
+		matches.append(f"replace(replace({mobile_column}, ' ', ''), '-', '') like %(digits)s")
+		values["digits"] = "%" + digits[-10:] + "%"
+	return "(" + " or ".join(matches) + ")"
 
 
 def _stage_counts(sales_person, search="", include_cancelled=False):
@@ -273,6 +295,9 @@ def orders(stage=None, search=None, cursor=None, limit=DEFAULT_LIMIT, include_ca
 		row["stage"] = stage_of(row.status)
 		row["kind"] = kinds[row.name]
 		row["visits"] = visits.get(row.name, [])
+		row["doctor"] = _doctor_of(row)
+		for field in (REFERRER_FIELD, REFERRER_NAME, REFERRER_HOSPITAL):
+			del row[field]
 	last = rows[-1] if rows else None
 	return {
 		"rows": rows,
@@ -288,7 +313,8 @@ def order(name):
 	own Reminders on it.
 
 	Read-only: nothing here lets the Sales Person change the order beyond
-	`comment` and `set_pcc_remarks`, so it carries no `actions`. `new_order`
+	`comment`, `set_pcc_remarks` and, on a draft, `set_doctor`, so it carries no
+	`actions`. `doctor` is the order's Referrer (`_doctor_of`). `new_order`
 	holds what the app's Add New Order sheet offers (`_new_order_choices`).
 	"""
 	_own_order(name)
@@ -306,6 +332,7 @@ def order(name):
 		"transaction_date": doc.transaction_date,
 		"delivery_date": doc.delivery_date,
 		"form": _form_answers(doc),
+		"doctor": _doctor_of(doc),
 		"items": [{"item_code": i.item_code, "item_name": i.item_name, "description": i.description, "qty": i.qty}
 			for i in doc.items],
 		"pcc_remarks": doc.get(PCC_REMARKS) or "",
@@ -463,19 +490,23 @@ def set_pcc_remarks(name, text):
 
 
 @frappe.whitelist(methods=["POST"])
-def new_order_from(name, request):
+def new_order_from(name, request, doctor=None):
 	"""Start a new draft order for the patient of one of the caller's orders, and return its name (V3 ticket 19).
 
 	The patient's details, address, phones, Referrer and PCC Remarks come from
 	order `name`; `request` (a dict or JSON) holds what is chosen fresh: `kind`
 	and its products, under the order form's keys, and `delivery_date`. See
-	`nhk.api.order_form.draft_from_order`. The draft waits for Operations in
-	Draft Orders like any form order; nothing is billed or submitted. Refused,
-	with nothing made, for an order that is not the caller's.
+	`nhk.api.order_form.draft_from_order`. `doctor`, a Referrer ID from
+	`doctors`, replaces the copied doctor (V3 ticket 26); empty or missing
+	keeps it. The draft waits for Operations in Draft Orders like any form
+	order; nothing is billed or submitted. Refused, with nothing made, for an
+	order that is not the caller's or an unknown doctor.
 	"""
 	sales_person = _own_order(name).sales_person
 	request = frappe.parse_json(request) if isinstance(request, str) else request
-	return {"name": draft_from_order(frappe.get_doc(ORDER, name), request, sales_person).name}
+	# An empty doctor from the app means "keep the copied one", not "no doctor".
+	doctor = cstr(doctor).strip() or None
+	return {"name": draft_from_order(frappe.get_doc(ORDER, name), request, sales_person, doctor).name}
 
 
 def _new_order_choices():
@@ -508,6 +539,96 @@ def _timeline(name):
 					"by": frappe.utils.get_fullname(v.owner), "field": field, "from": old, "to": new})
 	entries.sort(key=lambda e: e["at"])
 	return entries
+
+
+# ---------------------------------------------------------------------------
+# the order's doctor (V3 ticket 26)
+# ---------------------------------------------------------------------------
+
+def _doctor_of(row):
+	"""An order's doctor as the app shows it: `{id, doctor_name, hospital}` from its Referrer, Referrer Name and
+	Hospital Name; None while no Referrer is linked. `row` is the order or one of `orders`' rows."""
+	if not row.get(REFERRER_FIELD):
+		return None
+	return {"id": row.get(REFERRER_FIELD), "doctor_name": row.get(REFERRER_NAME),
+		"hospital": row.get(REFERRER_HOSPITAL) or None}
+
+
+@frappe.whitelist()
+def doctors(search=None, limit=DEFAULT_DOCTORS, start=0):
+	"""One page of the doctor master (Referrer), by name, for the caller to pick their order's doctor from.
+
+	`search` matches the doctor's ID, name, linked Hospital or free-text
+	hospital, or their mobile number (four digits or more; +91 and spaces do
+	not matter). Every doctor is listed whatever their Status (Active,
+	Inactive or none): Operations link Inactive doctors to new orders every
+	week, and few doctors are tied to a Sales Person (ticket 26 evidence).
+	Each row: `id`, `doctor_name`, `hospital` (the linked Hospital, which
+	becomes the order's Hospital Name), `hospital_text` (the free-text one),
+	`speciality` and `status`. Never the doctor's phone or commission.
+	`next_start` is the `start` of the next page, None on the last.
+	"""
+	current_sales_person()
+	limit = min(max(cint(limit) or DEFAULT_DOCTORS, 1), MAX_DOCTORS)
+	start = max(cint(start), 0)
+	search = cstr(search).strip()
+	values = {"limit": limit + 1, "start": start}
+	where = ""
+	if search:
+		where = "where " + _search_clause(search, ("r.name", "r.doctor_name", "r.hospital", "r.hospital_name"),
+			"r.mobile_number", values)
+	rows = frappe.db.sql(
+		f"""
+		select r.name as id, trim(r.doctor_name) as doctor_name, nullif(r.hospital, '') as hospital,
+			nullif(trim(r.hospital_name), '') as hospital_text, nullif(trim(r.speciality), '') as speciality,
+			ifnull(r.status, '') as status
+		from `tab{REFERRER}` r {where}
+		order by trim(r.doctor_name), r.name
+		limit %(limit)s offset %(start)s
+		""",
+		values,
+		as_dict=True,
+	)
+	more = len(rows) > limit
+	return {"rows": rows[:limit], "next_start": start + limit if more else None}
+
+
+@frappe.whitelist(methods=["POST"])
+def set_doctor(order, doctor):
+	"""Link Referrer `doctor` (an ID from `doctors`) to one of the caller's draft Sales Orders.
+
+	Referrer Name and Hospital Name fill from the doctor as a desk save fills
+	them (`nhk.api.order_form.referrer_values`). Only these fields are written,
+	without the order's own save, as `set_pcc_remarks` does; a Version keeps
+	the old values for the desk, and History says "Doctor set to … by …".
+	Once Operations submit the order it is theirs to change: a submitted or
+	cancelled order is refused, as is someone else's order or an unknown
+	doctor. The same doctor again changes nothing. Returns `changed` and the
+	order's `doctor` (`_doctor_of`). The form's typed doctor answer
+	(`form.doctor` in `order`) stays as the form had it: it is what was
+	written, and `doctor` is the doctor linked.
+	"""
+	sales_person = _own_order(order).sales_person
+	# Locked until the request ends, so Operations cannot submit it between this check and the write.
+	doc = frappe.get_doc(ORDER, order, for_update=True)
+	if doc.docstatus == 1:
+		frappe.throw(_("Sales Order {0} is already submitted. Ask Operations to change its doctor.").format(doc.name))
+	if doc.docstatus == 2:
+		frappe.throw(_("Sales Order {0} is cancelled. Its doctor cannot be changed.").format(doc.name))
+	values = referrer_values(doctor, doc)
+	if all(doc.get(field) == value for field, value in values.items()):
+		return {"changed": False, "doctor": _doctor_of(doc)}
+
+	# The order as it was, child rows and all under their own names, so the Version holds this one change.
+	before = frappe.get_doc(doc.as_dict())
+	doc.db_set(values, notify=True)
+	version = frappe.new_doc("Version")
+	if version.update_version_info(before, doc):
+		version.insert(ignore_permissions=True)
+	doctor_name = cstr(doc.get(REFERRER_NAME)).strip() or doc.get(REFERRER_FIELD)
+	doc.add_comment("Comment", _("Doctor set to {0} by {1}.").format(escape_html(doctor_name),
+		escape_html(sales_person)))
+	return {"changed": True, "doctor": _doctor_of(doc)}
 
 
 # ---------------------------------------------------------------------------

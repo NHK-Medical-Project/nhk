@@ -26,7 +26,9 @@ refuses an order that still has one.
 
 **The referring doctor is typed, never looked up**: the Referrer list is
 confidential. The text goes in `custom_of_doctor`; the office links the
-Referrer (mandatory on submit, skipped for the draft).
+Referrer (mandatory on submit, skipped for the draft). A logged-in Sales Person
+may link it themselves on their draft, from the app (`referrer_values`, V3
+ticket 26).
 
 **The token says whom it is from** (user, 2026-10-19). Each Sales Person stores
 a random token in `custom_order_form_token`; the office copies the link,
@@ -301,7 +303,7 @@ CARRIED_FIELDS = ("custom_referrer", "custom_referrer_name", "custom_referrer_ho
 	"contact_person", "contact_display", "contact_mobile", "contact_phone", "contact_email")
 
 
-def draft_from_order(source, form, sales_person):
+def draft_from_order(source, form, sales_person, doctor=None):
 	"""A new draft Sales Order for `source`'s patient, asking for what `form` asks for (V3 ticket 19).
 
 	A Sales Person whose patient needs something more (a CPAP after a sleep
@@ -315,6 +317,10 @@ def draft_from_order(source, form, sales_person):
 	rows at rate 0, nothing billed or submitted, the office's copy mailed. Both
 	orders name each other in a comment. The caller checks `source` is the Sales
 	Person's; no repeat check, as they are logged in.
+
+	`doctor`, a Referrer, replaces `source`'s doctor (V3 ticket 26): the draft
+	gets it as `referrer_values` gives it, and the form's doctor answer, which
+	would otherwise be a copy naming the old doctor, names the new one.
 	"""
 	form = frappe._dict(form if isinstance(form, dict) else {})
 	a = frappe._dict(dict.fromkeys(("titration_days", "test", "profession", "sleep_time", "wake_time",
@@ -327,8 +333,12 @@ def draft_from_order(source, form, sales_person):
 		frappe.throw(_("The date cannot be in the past."))
 	if a.test == SLEEP_STUDY:
 		a.study_date = date
+	carried = {f: source.get(f) for f in CARRIED_FIELDS}
+	if doctor is not None:
+		carried.update(referrer_values(doctor))
+		a.doctor = _doctor_answer(carried)
 
-	order = _new_draft(sales_person, source.customer, a, date, {f: source.get(f) for f in CARRIED_FIELDS})
+	order = _new_draft(sales_person, source.customer, a, date, carried)
 	order.add_comment("Comment", _("New order raised by {0} from {1}.").format(sales_person, source.name))
 	source.add_comment("Comment", _("New order {0} raised from this order by {1}.").format(order.name, sales_person))
 	_queue_copy(order.name)
@@ -340,14 +350,56 @@ def _patient_of(source):
 	known = {
 		"patient_name": source.customer_name, "mobile": source.customer_mobile_no, "email": source.customer_email_id,
 		"delivery_address": source.delivery_address, "permanent_address": source.permanent_address,
-		"doctor": ", ".join(cstr(v).strip() for v in (source.get("custom_referrer_name"),
-			source.get("custom_referrer_hospital")) if cstr(v).strip()),
+		"doctor": _doctor_answer(source),
 	}
 	answers = {}
 	for key in PATIENT_ANSWERS:
 		value = source.get(f"custom_of_{key}")
 		answers[key] = value if cstr(value).strip() else (known.get(key) or "")
 	return answers
+
+
+def _doctor_answer(values):
+	"""The form's doctor answer for a Referrer: its name and Hospital Name, as a person would type them."""
+	return ", ".join(cstr(values.get(f)).strip() for f in (REFERRER_NAME, REFERRER_HOSPITAL)
+		if cstr(values.get(f)).strip())
+
+
+# ---------------------------------------------------------------------------
+# the order's doctor (V3 ticket 26)
+# ---------------------------------------------------------------------------
+
+#: The doctor master. Each row is a doctor who refers patients: `doctor_name`, `hospital` (a Hospital) and the
+#: free-text `hospital_name` say who and where. It also holds each doctor's commission, never shown to a Sales
+#: Person.
+REFERRER = "Referrer"
+#: The Sales Order's link to its doctor, and the Referrer Name and Hospital Name (ticket 21) fetched from it.
+REFERRER_FIELD = "custom_referrer"
+REFERRER_NAME = "custom_referrer_name"
+REFERRER_HOSPITAL = "custom_referrer_hospital"
+
+
+def referrer_values(doctor, order=None):
+	"""The Sales Order values a desk save stores when Referrer `doctor` is linked: the link, and every field
+	fetched from it (Referrer Name, Hospital Name), through Frappe's own fetch. On `order`, a field fetched only
+	when empty keeps a value it has, as on the desk. Refuses an empty or unknown doctor.
+
+	The public order form never looks the list up (the doctor is typed); a
+	logged-in Sales Person picks from it (`nhk.api.sales_person.doctors`).
+	"""
+	doctor = cstr(doctor).strip()
+	if not doctor:
+		frappe.throw(_("Choose a doctor."))
+	fetched = [df for df in frappe.get_meta(ORDER).get_fields_to_fetch(REFERRER_FIELD)
+		if not df.fetch_if_empty or not (order and order.get(df.fieldname))]
+	values = frappe.db.get_value(REFERRER, doctor, ["name", *(df.fetch_from.split(".")[-1] for df in fetched)],
+		as_dict=True)
+	if not values:
+		frappe.throw(_("Doctor {0} not found.").format(doctor), frappe.DoesNotExistError)
+	holder = frappe.new_doc(ORDER)
+	for df in fetched:
+		holder.set_fetch_from_value(REFERRER, df, values)
+	return {REFERRER_FIELD: values.name, **{df.fieldname: holder.get(df.fieldname) for df in fetched}}
 
 
 # ---------------------------------------------------------------------------
