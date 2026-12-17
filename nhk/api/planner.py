@@ -173,9 +173,9 @@ def _stage(row):
 	return _("With {0} ({1})").format(name, _(row.technician_response))
 
 
-_CUSTOMER_FIELDS = ("name", "customer_name", "mobile_no", "permanent_address", "delivery_address", "city", "pincode",
-					"deli_city", "deli_pincode", "custom_google_map_latitude", "custom_google_map_longitude",
-					"custom_latitude", "custom_longitude", "deli_latitude", "deli_longitude")
+_CUSTOMER_FIELDS = ("name", "customer_name", "mobile_number", "mobile_no", "permanent_address", "delivery_address",
+					"city", "pincode", "deli_city", "deli_pincode", "custom_google_map_latitude",
+					"custom_google_map_longitude", "custom_latitude", "custom_longitude", "deli_latitude", "deli_longitude")
 
 #: The Customer's own coordinates, best first: the office's Google Maps pin, then the older fields.
 _SAVED_COORDINATES = (("custom_google_map_latitude", "custom_google_map_longitude"),
@@ -190,11 +190,23 @@ def _customers(names):
 		f"select {columns} from `tabCustomer` where name in %(names)s", {"names": sorted(names)}, as_dict=True)}
 
 
+#: India, roughly: (south, north) latitude and (west, east) longitude. NHK's patients are all in it.
+INDIA = ((6.0, 37.5), (68.0, 97.5))
+
+
+def _in_india(lat, lng):
+	return INDIA[0][0] <= lat <= INDIA[0][1] and INDIA[1][0] <= lng <= INDIA[1][1]
+
+
 def _saved_place(customer):
+	"""The Customer's saved coordinates, if they are in India. A pair typed the wrong way round (latitude 77.8,
+	longitude 12.7: one real patient) is read the right way round; anything else outside India is ignored."""
 	for lat_field, lng_field in _SAVED_COORDINATES:
 		lat, lng = flt(customer.get(lat_field)), flt(customer.get(lng_field))
-		if _is_place(lat, lng):
+		if _in_india(lat, lng):
 			return lat, lng
+		if _in_india(lng, lat):
+			return lng, lat
 	return None
 
 
@@ -229,7 +241,7 @@ def _jobs(date_from=None, date_to=None, kinds=None, area=None, ids=None):
 			"assignable": not row.started, "started": row.started,
 			"sales_order": row.sales_order, "visit": row.visit, "customer": row.customer,
 			"patient_name": cstr(row.customer_name or customer.get("customer_name")).strip(),
-			"mobile": cstr(row.mobile or customer.get("mobile_no")).strip(),
+			"mobile": cstr(row.mobile or customer.get("mobile_number") or customer.get("mobile_no")).strip(),
 			"address": address, "date": str(row.date) if row.date else None,
 			"technician_id": row.technician_id, "technician_name": cstr(row.technician_name).strip() or None,
 			"technician_response": row.technician_response if row.visit else None,
@@ -409,7 +421,7 @@ def _look_up(candidate):
 	best = answer[0] if answer else {}
 	row = frappe.get_doc({
 		"doctype": CACHE_DOCTYPE, "query_key": cache_key(candidate.query), "query": candidate.query,
-		"precision": candidate.precision, "found": 1 if best else 0,
+		"match_level": candidate.precision, "found": 1 if best else 0,
 		"latitude": flt(best.get("lat")) if best else None, "longitude": flt(best.get("lon")) if best else None,
 		"display_name": best.get("display_name"), "looked_up_at": now_datetime(),
 	}).insert(ignore_permissions=True, ignore_if_duplicate=True)

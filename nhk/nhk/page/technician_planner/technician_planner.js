@@ -170,7 +170,6 @@ nhk.TechnicianPlanner = class TechnicianPlanner {
 		this.pins.clearLayers();
 		this.people.clearLayers();
 		this.markers = {};
-		const bounds = [];
 		const seen = {};
 
 		for (const job of this.jobs) {
@@ -189,7 +188,6 @@ nhk.TechnicianPlanner = class TechnicianPlanner {
 			marker.on("click", (e) => this.on_pin_click(job, e));
 			marker.addTo(this.pins);
 			this.markers[job.id] = marker;
-			bounds.push(at);
 		}
 
 		for (const t of this.technicians) {
@@ -213,9 +211,10 @@ nhk.TechnicianPlanner = class TechnicianPlanner {
 				.addTo(this.people);
 		}
 
-		if (!this.fitted && bounds.length) {
-			this.map.fitBounds(bounds, { padding: [30, 30], maxZoom: 13 });
-			this.fitted = true;
+		// Open on Bangalore around the office, not on the pins: one bad saved location would pull the view away.
+		if (!this.centered) {
+			this.map.setView(this.office ? [this.office.lat, this.office.lng] : C.BANGALORE, 11);
+			this.centered = true;
 		}
 		this.render_summary();
 		this.render_trip();

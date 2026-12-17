@@ -298,6 +298,22 @@ def test_saved_customer_coordinates_place_the_pin_exactly(cleanup):
 	assert (job["lat"], job["lng"], job["precision"], job["approximate"]) == (12.9716, 77.5946, "exact", False), job
 
 
+def test_saved_coordinates_typed_the_wrong_way_round_are_read_the_right_way_round(cleanup):
+	"""A real patient on nhk-test.local has latitude 77.80, longitude 12.75: the pin landed in the Arctic."""
+	so = _waiting_first_technician("Sales")
+	_place_customer(cleanup, _customer_of(so), lat="77.8003616", lng="12.7472495")
+	job = _job("order:" + so)
+	assert (job["lat"], job["lng"], job["precision"]) == (12.7472495, 77.8003616, "exact"), job
+
+
+def test_saved_coordinates_outside_india_are_not_used(cleanup):
+	so = _waiting_first_technician("Sales")
+	_clear_order_address(cleanup, so)
+	_place_customer(cleanup, _customer_of(so), lat="51.5072", lng="-0.1276", permanent_address="")
+	job = _job("order:" + so)
+	assert job["lat"] is None and job["precision"] is None, job
+
+
 def test_an_address_not_looked_up_yet_has_no_location_and_the_list_never_calls_nominatim(cleanup):
 	so = _waiting_first_technician("Sales")
 	address = "77 Never Looked Up Road, Testpura, Bangalore 560999"
