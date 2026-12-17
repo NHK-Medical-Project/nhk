@@ -126,15 +126,21 @@ def test_saved_even_when_the_push_fails(cleanup):
 	user = _sales_person_only()
 	_register(cleanup, user)
 
+	down = "Firebase is down %s" % uuid.uuid4().hex[:6]
+
 	def fail(**kwargs):
-		raise RuntimeError("Firebase is down")
+		raise RuntimeError(down)
 
-	with _Captured():
-		notify._send_one = fail
-		order = _submit(cleanup, user)
-		frappe.db.commit()
-
-	assert set(_saved(cleanup, "Sales Order", order)) == {user}
+	try:
+		with _Captured():
+			notify._send_one = fail
+			order = _submit(cleanup, user)
+			frappe.db.commit()
+		assert set(_saved(cleanup, "Sales Order", order)) == {user}
+	finally:
+		# The failure is logged, as it should be; the log goes with the test.
+		for name in frappe.get_all("Error Log", filters={"error": ("like", "%%%s%%" % down)}, pluck="name"):
+			cleanup.add("Error Log", name)
 
 
 def test_the_visit_alert_is_saved_for_the_technician(cleanup):
