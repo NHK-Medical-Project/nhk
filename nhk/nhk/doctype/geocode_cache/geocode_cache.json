@@ -1,0 +1,106 @@
+{
+ "actions": [],
+ "autoname": "field:query_key",
+ "creation": "2026-12-18 10:00:00.000000",
+ "description": "Places the Technician Planner looked up on OpenStreetMap Nominatim, found or not, so none is looked up twice.",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "field_order": [
+  "query",
+  "precision",
+  "found",
+  "latitude",
+  "longitude",
+  "display_name",
+  "looked_up_at",
+  "query_key"
+ ],
+ "fields": [
+  {
+   "fieldname": "query",
+   "fieldtype": "Small Text",
+   "in_list_view": 1,
+   "label": "Looked Up",
+   "read_only": 1,
+   "reqd": 1
+  },
+  {
+   "fieldname": "precision",
+   "fieldtype": "Select",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Precision",
+   "options": "address\narea\npincode\ncity",
+   "read_only": 1
+  },
+  {
+   "default": "0",
+   "fieldname": "found",
+   "fieldtype": "Check",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Found",
+   "read_only": 1
+  },
+  {
+   "fieldname": "latitude",
+   "fieldtype": "Float",
+   "label": "Latitude",
+   "precision": "7",
+   "read_only": 1
+  },
+  {
+   "fieldname": "longitude",
+   "fieldtype": "Float",
+   "label": "Longitude",
+   "precision": "7",
+   "read_only": 1
+  },
+  {
+   "fieldname": "display_name",
+   "fieldtype": "Small Text",
+   "label": "OpenStreetMap Place",
+   "read_only": 1
+  },
+  {
+   "fieldname": "looked_up_at",
+   "fieldtype": "Datetime",
+   "label": "Looked Up At",
+   "read_only": 1
+  },
+  {
+   "fieldname": "query_key",
+   "fieldtype": "Data",
+   "hidden": 1,
+   "label": "Query Key",
+   "read_only": 1,
+   "unique": 1
+  }
+ ],
+ "in_create": 1,
+ "links": [],
+ "modified": "2026-12-18 10:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "nhk",
+ "name": "Geocode Cache",
+ "naming_rule": "By fieldname",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "delete": 1,
+   "export": 1,
+   "read": 1,
+   "report": 1,
+   "role": "System Manager"
+  },
+  {
+   "read": 1,
+   "report": 1,
+   "role": "NHK Admin"
+  }
+ ],
+ "sort_field": "creation",
+ "sort_order": "DESC",
+ "states": [],
+ "title_field": "query"
+}

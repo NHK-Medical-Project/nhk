@@ -1,0 +1,665 @@
+"""The Technician Planner: patients waiting for a technician, on a map (V3 ticket 34, prototype).
+
+Operations sits in Tamil Nadu and does not know Bangalore. The page `technician-planner` puts a pin on an
+OpenStreetMap map for every patient job, so nearby patients can go to the same technician in one trip. Pins and
+straight-line km only, never routes (the client, 12 Dec; owner, 18 Dec: OpenStreetMap, not Google).
+
+**Jobs.** One per thing a technician has to go and do, in three kinds: *Technician visit*, *Pickup*, *Service*
+(NHK never says "Delivery" on screen, owner 16 Dec). Each job is in one state:
+
+* **waiting** -- nobody has it. The order-level rules are the ones the desk offers a button on:
+  * a Sales or Service order in `Order` waiting for its first technician (`ops.FIRST_TECHNICIAN_DUE`, the desk's
+    Assign Technician), with no open visit made by hand;
+  * a Rental `Approved` with no open visit (the desk's Ready for Delivery, which names the technician);
+  * a Rental `Ready for Pickup` with no open Pickup visit (the desk's Assign Pickup).
+* **rejected** -- an open visit its technician handed back. Waiting again.
+* **assigned** -- an open visit a technician has (Pending or Accepted), not done. Shown muted, with the name.
+
+Open visits on finished orders (`office.FINISHED_ORDER_STATUSES`) are leftovers, not work, as on the office's
+other boards. A Rental still `Pending` is waiting for approval, not a technician, and is not on the map.
+
+**Assigning.** `assign` gives a group of jobs to one technician through the paths the desk already uses, one job
+at a time, each committed on its own as if Operations had pressed the button on each order in turn: the fork's
+`assign_technician` / `assign_technician_service` / `make_ready_for_delivery`, `pickup.assign_pickup_for_order`,
+and `assignment.reassign_visit` for a visit (never `force`: a visit someone has arrived at is moved from the desk).
+
+**Where a patient is.** The Customer's saved coordinates when there are any (244 of 17,275 customers on live).
+Otherwise the address is looked up on OpenStreetMap Nominatim -- never while the page loads, only by "Locate
+missing", a capped background run at one request a second (Nominatim's usage policy). Each text looked up is kept
+in `Geocode Cache`, found or not, so nothing is ever looked up twice. The Customer's own coordinate fields are
+left alone: `nhk.api.distance` pays technicians from them. When the address is not found, the locality, then the
+PIN code, then the city stand in, and the pin is marked approximate.
+"""
+
+import hashlib
+import json
+import re
+import time
+from collections import namedtuple
+
+import frappe
+import requests
+from frappe import _
+from frappe.utils import add_days, cint, cstr, flt, getdate, now_datetime, today
+
+from nhk.api import addresses, ops
+from nhk.api.distance import _is_place, office_location, straight_line_km
+from nhk.api.office import FINISHED_ORDER_STATUSES
+
+# ---------------------------------------------------------------------------
+# kinds and states
+# ---------------------------------------------------------------------------
+
+TECHNICIAN_VISIT, PICKUP, SERVICE = "Technician visit", "Pickup", "Service"
+KINDS = (TECHNICIAN_VISIT, PICKUP, SERVICE)
+
+#: The kind of an open visit, by its `type`. A Replacement is a service call at the patient's home.
+VISIT_KINDS = {
+	"Delivery": TECHNICIAN_VISIT,
+	"Technician Assignment For Sales": TECHNICIAN_VISIT,
+	"Pickup": PICKUP,
+	"Service": SERVICE,
+	"Technician Assignment For Service": SERVICE,
+	"Replacement": SERVICE,
+}
+
+WAITING, REJECTED, ASSIGNED = "waiting", "rejected", "assigned"
+
+#: How a job is given out, and the existing path that does it (`_ASSIGNERS`).
+FIRST_TECHNICIAN, DELIVERY, PICKUP_ORDER, REASSIGN = "first_technician", "delivery", "pickup", "reassign"
+
+#: The window the page opens on: the last 30 days to 30 days ahead, by the job's date.
+DEFAULT_DAYS_BACK, DEFAULT_DAYS_AHEAD = 30, 30
+
+
+def _require_office():
+	"""`share` on Technician Visit Entry: what "the office" means on the desk (`assignment.reassign_visit`).
+	NHK Admin and System Manager hold it; a technician does not."""
+	frappe.has_permission("Technician Visit Entry", "share", throw=True)
+
+
+# ---------------------------------------------------------------------------
+# the jobs
+# ---------------------------------------------------------------------------
+
+_OPEN_VISIT_ON = "exists(select 1 from `tabTechnician Visit Entry` ov where ov.sales_order_id = so.name and ov.status = 'Assigned'{0})"
+
+_ORDER_COLUMNS = """so.name as sales_order, so.order_type, so.status as order_status, so.customer, so.customer_name,
+	so.customer_mobile_no as mobile, so.permanent_address_link, so.permanent_address, so.delivery_address"""
+
+#: The waiting order-level jobs: (id prefix, how it is assigned, where, the job's date).
+_ORDER_JOBS = (
+	("order", FIRST_TECHNICIAN, f"{ops.FIRST_TECHNICIAN_DUE} and not {_OPEN_VISIT_ON.format('')}",
+	 "so.transaction_date"),
+	("order", DELIVERY, f"so.order_type = 'Rental' and so.status = 'Approved' and not {_OPEN_VISIT_ON.format('')}",
+	 "so.transaction_date"),
+	("pickup", PICKUP_ORDER,
+	 f"so.order_type = 'Rental' and so.status = 'Ready for Pickup' and not {_OPEN_VISIT_ON.format(' and ov.type = %(pickup)s')}",
+	 "date(coalesce(so.pickup_date, so.end_date, so.transaction_date))"),
+)
+
+
+def _window(date_from, date_to):
+	return (getdate(date_from or add_days(today(), -DEFAULT_DAYS_BACK)),
+			getdate(date_to or add_days(today(), DEFAULT_DAYS_AHEAD)))
+
+
+def _list(value):
+	if not value:
+		return []
+	if isinstance(value, str):
+		value = json.loads(value) if value.strip().startswith("[") else [value]
+	return [cstr(v) for v in value if cstr(v)]
+
+
+def _rows(date_from, date_to, ids=None):
+	"""Every job row, from SQL, before kinds, places and filters. `ids` reads just those jobs, at any date."""
+	start, end = _window(date_from, date_to)
+	orders = sorted({i.split(":", 1)[1] for i in ids or () if i.split(":", 1)[0] in ("order", "pickup")})
+	visits = sorted({i.split(":", 1)[1] for i in ids or () if i.startswith("visit:")})
+	values = {"start": start, "end": end, "pickup": "Pickup", "finished": FINISHED_ORDER_STATUSES,
+			  "orders": orders or [""], "visits": visits or [""]}
+	rows = []
+
+	for prefix, assign_by, where, day in _ORDER_JOBS:
+		scope = "so.name in %(orders)s" if ids is not None else f"{day} between %(start)s and %(end)s"
+		for row in frappe.db.sql(
+			f"""select {_ORDER_COLUMNS}, {day} as date from `tabSales Order` so
+			where so.docstatus = 1 and {where} and {scope}""", values, as_dict=True,
+		):
+			row.update(id="%s:%s" % (prefix, row.sales_order), assign_by=assign_by, visit=None, area=None,
+					   visit_type=None, technician_id=None, technician_name=None, technician_response=None,
+					   started=False, state=WAITING)
+			if ids is None or row.id in ids:
+				rows.append(row)
+
+	day = "date(coalesce(v.scheduled_datetime, v.creation))"
+	scope = "v.name in %(visits)s" if ids is not None else f"{day} between %(start)s and %(end)s"
+	for row in frappe.db.sql(
+		f"""select v.name as visit, v.type as visit_type, v.technician_id, v.technician_name, v.area,
+			ifnull(nullif(v.technician_response, ''), 'Pending') as technician_response,
+			v.started_at is not null as started, {day} as date,
+			so.name as sales_order, so.order_type, so.status as order_status,
+			coalesce(so.customer, v.patient_id) as customer, coalesce(so.customer_name, v.patient_name) as customer_name,
+			so.customer_mobile_no as mobile, so.permanent_address_link, so.permanent_address, so.delivery_address
+		from `tabTechnician Visit Entry` v
+		left join `tabSales Order` so on so.name = v.sales_order_id
+		where v.status = 'Assigned' and ifnull(so.status, '') not in %(finished)s and {scope}""",
+		values, as_dict=True,
+	):
+		row.update(id="visit:" + row.visit, assign_by=REASSIGN, started=bool(row.started),
+				   state=REJECTED if row.technician_response == "Rejected" else ASSIGNED)
+		rows.append(row)
+	return rows
+
+
+def _kind(row):
+	if row.visit_type:
+		return VISIT_KINDS.get(row.visit_type, TECHNICIAN_VISIT)
+	if row.assign_by == PICKUP_ORDER:
+		return PICKUP
+	return SERVICE if row.order_type == "Service" else TECHNICIAN_VISIT
+
+
+def _stage(row):
+	"""What the job is waiting for, in Operations' words."""
+	name = cstr(row.technician_name).strip() or row.technician_id
+	if row.state == WAITING:
+		return _("Waiting for a technician")
+	if row.state == REJECTED:
+		return _("Rejected by {0}").format(name)
+	if row.started:
+		return _("{0} has arrived").format(name)
+	return _("With {0} ({1})").format(name, _(row.technician_response))
+
+
+_CUSTOMER_FIELDS = ("name", "customer_name", "mobile_no", "permanent_address", "delivery_address", "city", "pincode",
+					"deli_city", "deli_pincode", "custom_google_map_latitude", "custom_google_map_longitude",
+					"custom_latitude", "custom_longitude", "deli_latitude", "deli_longitude")
+
+#: The Customer's own coordinates, best first: the office's Google Maps pin, then the older fields.
+_SAVED_COORDINATES = (("custom_google_map_latitude", "custom_google_map_longitude"),
+					  ("custom_latitude", "custom_longitude"), ("deli_latitude", "deli_longitude"))
+
+
+def _customers(names):
+	if not names:
+		return {}
+	columns = ", ".join("`%s`" % f for f in _CUSTOMER_FIELDS)
+	return {c.name: c for c in frappe.db.sql(
+		f"select {columns} from `tabCustomer` where name in %(names)s", {"names": sorted(names)}, as_dict=True)}
+
+
+def _saved_place(customer):
+	for lat_field, lng_field in _SAVED_COORDINATES:
+		lat, lng = flt(customer.get(lat_field)), flt(customer.get(lng_field))
+		if _is_place(lat, lng):
+			return lat, lng
+	return None
+
+
+def _address(row, customer):
+	"""The order's address (`addresses.text_of`), else the patient's own."""
+	text = addresses.text_of(row, row.area)
+	if not text:
+		text = next((t for t in (
+			addresses._plain(addresses.MAPS_URL.sub("", cstr(customer.get(f)))) for f in ("permanent_address", "delivery_address")
+		) if t), "")
+	return text
+
+
+def _jobs(date_from=None, date_to=None, kinds=None, area=None, ids=None):
+	"""The jobs, each a dict the page draws as it is (see `jobs`)."""
+	rows = _rows(date_from, date_to, ids=set(ids) if ids is not None else None)
+	customers = _customers({r.customer for r in rows if r.customer})
+	kinds = set(_list(kinds)) or set(KINDS)
+	needle = cstr(area).strip().lower()
+
+	found = []
+	for row in rows:
+		customer = customers.get(row.customer) or frappe._dict()
+		kind = _kind(row)
+		address = _address(row, customer)
+		if kind not in kinds or (needle and needle not in (address + " " + cstr(row.area)).lower()):
+			continue
+		info = {"address": address, "pincode": customer.get("pincode") or customer.get("deli_pincode"),
+				"city": customer.get("city") or customer.get("deli_city")}
+		found.append({
+			"id": row.id, "kind": kind, "state": row.state, "stage": _stage(row), "assign_by": row.assign_by,
+			"assignable": not row.started, "started": row.started,
+			"sales_order": row.sales_order, "visit": row.visit, "customer": row.customer,
+			"patient_name": cstr(row.customer_name or customer.get("customer_name")).strip(),
+			"mobile": cstr(row.mobile or customer.get("mobile_no")).strip(),
+			"address": address, "date": str(row.date) if row.date else None,
+			"technician_id": row.technician_id, "technician_name": cstr(row.technician_name).strip() or None,
+			"technician_response": row.technician_response if row.visit else None,
+			"saved_place": _saved_place(customer), "candidates": candidates(info),
+		})
+
+	_place(found)
+	found.sort(key=lambda j: (j["date"] or "", j["id"]))
+	return found
+
+
+@frappe.whitelist()
+def jobs(date_from=None, date_to=None, kinds=None, area=None):
+	"""Everything the page draws.
+
+	* `jobs`: one per job -- `id` (`order:<SO>`, `pickup:<SO>` or `visit:<visit>`), `kind`, `state`, `stage`,
+	  `assign_by`, `assignable`, the order, the patient (`patient_name`, `mobile`, `address`), `date`, the
+	  technician on it, and its place: `lat`, `lng`, `precision` (exact, address, area, pincode, city or None),
+	  `approximate`, `needs_lookup`.
+	* `technicians`: every technician with an app login, with their last known position.
+	* `office`: NHK's office, where every distance is measured from (`distance.office_location`).
+
+	Filters: `date_from`/`date_to` (the last 30 days to 30 ahead by default), `kinds` (a JSON list), `area` (any
+	part of the address).
+	"""
+	_require_office()
+	start, end = _window(date_from, date_to)
+	office = office_location()
+	return {
+		"date_from": str(start), "date_to": str(end), "kinds": list(KINDS),
+		"jobs": _jobs(start, end, kinds, area),
+		"technicians": _technicians(),
+		"office": {"lat": office[0], "lng": office[1]} if office else None,
+		"locate": _status(),
+	}
+
+
+# ---------------------------------------------------------------------------
+# where a patient is: saved coordinates, else OpenStreetMap Nominatim, cached
+# ---------------------------------------------------------------------------
+
+CACHE_DOCTYPE = "Geocode Cache"
+
+Candidate = namedtuple("Candidate", "precision query")
+
+#: Precisions that put the pin near, not at, the patient's door.
+APPROXIMATE = ("area", "pincode", "city")
+
+#: An Indian PIN code: six digits, the first not 0, sometimes written "560 037". Not part of a phone number.
+_PIN = re.compile(r"(?<!\d)([1-9]\d{2})\s?(\d{3})(?!\d)")
+
+#: City names as patients write them, and the name looked up. The last one in the address wins.
+CITY_WORDS = {"bangalore": "Bengaluru", "bengaluru": "Bengaluru", "banglore": "Bengaluru", "hosur": "Hosur",
+			  "mysore": "Mysuru", "mysuru": "Mysuru", "tumkur": "Tumakuru", "tumakuru": "Tumakuru",
+			  "chennai": "Chennai", "krishnagiri": "Krishnagiri"}
+_CITY = re.compile(r"\b(%s)\b" % "|".join(CITY_WORDS), re.I)
+
+
+def _clean(text):
+	return re.sub(r"\s+", " ", cstr(text)).strip(" ,.-")
+
+
+def candidates(info):
+	"""What to look up for one patient, best first: the address, its last two and last one parts (the
+	locality, without the PIN code), the PIN code, the city. `info`: `address`, `pincode`, `city`."""
+	text = addresses.MAPS_URL.sub("", cstr(info.get("address")))
+	parts = [p for p in (_clean(p) for p in re.split(r"[\n,|]+", text)) if p]
+	bare = [p for p in (_clean(_PIN.sub("", p)) for p in parts) if p]
+
+	pin = re.sub(r"\D", "", cstr(info.get("pincode")))
+	if not _PIN.fullmatch(pin):
+		found = _PIN.findall(text)
+		pin = "".join(found[-1]) if found else ""
+	city = _clean(info.get("city"))
+	if not city:
+		words = _CITY.findall(text)
+		city = CITY_WORDS[words[-1].lower()] if words else ""
+
+	out = []
+	if parts:
+		out.append(Candidate("address", ", ".join(parts)))
+	for n in (2, 1):
+		if len(bare) > n and not (n == 1 and bare[-1].lower() in CITY_WORDS):
+			out.append(Candidate("area", ", ".join(bare[-n:])))
+	if pin:
+		out.append(Candidate("pincode", pin))
+	if city:
+		out.append(Candidate("city", city))
+
+	seen, unique = set(), []
+	for c in out:
+		if c.query.lower() not in seen:
+			seen.add(c.query.lower())
+			unique.append(c)
+	return unique
+
+
+def cache_key(query):
+	"""The cache row's name: the query text, case and spacing aside."""
+	return hashlib.sha1(_clean(query).lower().encode()).hexdigest()
+
+
+def _cached(queries):
+	keys = {cache_key(q): q for q in queries}
+	if not keys:
+		return {}
+	return {keys[r.name]: r for r in frappe.get_all(
+		CACHE_DOCTYPE, filters={"name": ("in", list(keys))}, fields=["name", "found", "latitude", "longitude"])}
+
+
+def _place(jobs):
+	"""Set each job's place: saved coordinates, else the best cached candidate. Never calls Nominatim.
+
+	`needs_lookup` is set while a better candidate than the one used has not been looked up yet."""
+	cache = _cached({c.query for job in jobs for c in job["candidates"]})
+	for job in jobs:
+		saved, cands = job.pop("saved_place"), job.pop("candidates")
+		job["candidates"] = [list(c) for c in cands]
+		job.update(lat=None, lng=None, precision=None, approximate=False, needs_lookup=False)
+		if saved:
+			job.update(lat=saved[0], lng=saved[1], precision="exact")
+			continue
+		for c in cands:
+			row = cache.get(c.query)
+			if not row:
+				job["needs_lookup"] = True
+			elif row.found:
+				job.update(lat=flt(row.latitude), lng=flt(row.longitude), precision=c.precision,
+						   approximate=c.precision in APPROXIMATE)
+				break
+
+
+NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
+
+#: Nominatim's usage policy asks every application to identify itself.
+USER_AGENT = "NHK Technician Planner (Frappe app nhk; low volume, cached)"
+
+#: At most one request a second (Nominatim's usage policy), with a margin.
+SECONDS_BETWEEN_REQUESTS = 1.1
+
+#: A run of "Locate missing" stops after this many requests: about five minutes, never a bulk job.
+MAX_LOOKUPS_PER_RUN = 250
+
+#: How far around the office a result is preferred (degrees, about 110 km). A preference, not a limit.
+_NEAR_OFFICE = 1.0
+
+
+def nominatim_request(candidate):
+	"""(url, params, headers) for one lookup. A PIN code and a city are structured queries."""
+	params = {"format": "jsonv2", "limit": 1, "countrycodes": "in"}
+	field = {"pincode": "postalcode", "city": "city"}.get(candidate.precision, "q")
+	params[field] = candidate.query
+	office = office_location()
+	if office:
+		lat, lng = office
+		params["viewbox"] = "%s,%s,%s,%s" % (lng - _NEAR_OFFICE, lat + _NEAR_OFFICE, lng + _NEAR_OFFICE, lat - _NEAR_OFFICE)
+	return NOMINATIM_URL, params, {"User-Agent": USER_AGENT, "Accept-Language": "en"}
+
+
+def _call_nominatim(params):
+	"""The one place this module reaches Nominatim; tests replace it."""
+	url, _params, headers = nominatim_request(Candidate("address", ""))
+	response = requests.get(url, params=params, headers=headers, timeout=15)
+	response.raise_for_status()
+	return response.json()
+
+
+def _sleep(seconds):
+	"""Waiting between requests; tests replace it."""
+	time.sleep(seconds)
+
+
+def _look_up(candidate):
+	"""Ask Nominatim once and keep the answer, found or not. Returns the cache row."""
+	_url, params, _headers = nominatim_request(candidate)
+	answer = _call_nominatim(params) or []
+	best = answer[0] if answer else {}
+	row = frappe.get_doc({
+		"doctype": CACHE_DOCTYPE, "query_key": cache_key(candidate.query), "query": candidate.query,
+		"precision": candidate.precision, "found": 1 if best else 0,
+		"latitude": flt(best.get("lat")) if best else None, "longitude": flt(best.get("lon")) if best else None,
+		"display_name": best.get("display_name"), "looked_up_at": now_datetime(),
+	}).insert(ignore_permissions=True, ignore_if_duplicate=True)
+	frappe.db.commit()
+	return row
+
+
+def locate(jobs, max_lookups=MAX_LOOKUPS_PER_RUN, progress=None):
+	"""Look up what `jobs` still need, best candidate first, until each is found or out of candidates.
+
+	At most `max_lookups` requests, one every `SECONDS_BETWEEN_REQUESTS`; whatever is cached is never asked
+	again. `progress(summary)` is called after each job. Returns the summary: `jobs`, `done`, `located`,
+	`lookups`, `stopped_at_cap`, `error`.
+	"""
+	summary = {"jobs": len(jobs), "done": 0, "located": 0, "lookups": 0, "stopped_at_cap": False, "error": None}
+	for job in jobs:
+		if job.get("precision") == "exact":
+			summary["done"] += 1
+			continue
+		located = False
+		for precision, query in job.get("candidates") or ():
+			candidate = Candidate(precision, query)
+			row = _cached([query]).get(query)
+			if not row:
+				if summary["lookups"] >= max_lookups:
+					summary["stopped_at_cap"] = True
+					return summary
+				if summary["lookups"]:
+					_sleep(SECONDS_BETWEEN_REQUESTS)
+				summary["lookups"] += 1
+				try:
+					row = _look_up(candidate)
+				except Exception:
+					# Not cached: a request that failed is asked again next time. Stop: Nominatim may be
+					# refusing us, and hammering it would break its policy.
+					frappe.log_error(title="Technician Planner: Nominatim lookup failed", message=frappe.get_traceback())
+					summary["error"] = _("OpenStreetMap did not answer. Try again later.")
+					return summary
+			if row.found:
+				located = True
+				break
+		summary["done"] += 1
+		summary["located"] += located
+		if progress:
+			progress(summary)
+	return summary
+
+
+# -- "Locate missing": one background run at a time, its progress in the cache ------------------------------
+
+STATUS_KEY = "nhk:technician_planner:locate"
+_JOB_ID = "nhk-technician-planner-locate"
+
+#: A queued or running status older than this is a run that died; another may start.
+_STALE_AFTER_SECONDS = 15 * 60
+
+
+def _status():
+	return frappe.cache.get_value(STATUS_KEY) or {"state": "idle"}
+
+
+def _set_status(**status):
+	status["updated_at"] = time.time()
+	frappe.cache.set_value(STATUS_KEY, status, expires_in_sec=6 * 3600)
+	return status
+
+
+def _enqueue(**kwargs):
+	frappe.enqueue(**kwargs)
+
+
+@frappe.whitelist()
+def locate_missing(date_from=None, date_to=None, kinds=None, area=None):
+	"""Queue one background run that looks up the patients the map cannot place yet (the page's filters).
+	While one is queued or running, says so instead of queueing another."""
+	_require_office()
+	status = _status()
+	if status.get("state") in ("queued", "running") and time.time() - flt(status.get("updated_at")) < _STALE_AFTER_SECONDS:
+		return status
+	status = _set_status(state="queued", done=0, jobs=0, located=0, lookups=0, by=frappe.session.user)
+	_enqueue(method="nhk.api.planner.run_locate", queue="long", timeout=MAX_LOOKUPS_PER_RUN * 5, job_id=_JOB_ID,
+			 deduplicate=True, filters={"date_from": date_from, "date_to": date_to, "kinds": kinds, "area": area})
+	return status
+
+
+@frappe.whitelist()
+def locate_status():
+	"""Where the "Locate missing" run is: `state` (idle, queued, running, done, failed) and its counts."""
+	_require_office()
+	return _status()
+
+
+def run_locate(filters=None):
+	"""The background run behind `locate_missing`: patients with no pin first, then approximate ones."""
+	try:
+		pending = [j for j in _jobs(**(filters or {})) if j["needs_lookup"]]
+		pending.sort(key=lambda j: j["lat"] is not None)
+		_set_status(state="running", jobs=len(pending), done=0, located=0, lookups=0)
+		summary = locate(pending, progress=lambda s: _set_status(state="running", **s))
+		_set_status(state="failed" if summary["error"] else "done", **summary)
+	except Exception:
+		frappe.log_error(title="Technician Planner: Locate missing failed", message=frappe.get_traceback())
+		_set_status(state="failed", error=_("Locate missing stopped with an error; see the Error Log."))
+		raise
+
+
+# ---------------------------------------------------------------------------
+# technicians and km
+# ---------------------------------------------------------------------------
+
+def _technicians():
+	"""Every technician with an enabled app login, with their last known position: the latest point from a
+	check-in or a check-out (`Technician Check In`), whichever is later. `lat`/`lng` None when there is none."""
+	rows = frappe.db.sql(
+		"""select td.name as technician_id, trim(td.name1) as technician_name, td.mobile_number
+		from `tabTechnician Details` td join `tabUser` u on u.name = td.user_mail_id and u.enabled = 1
+		order by td.name1""", as_dict=True)
+	last = {}
+	for technician, at, lat, lng in frappe.db.sql(
+		"""select technician_id, checked_in_at, latitude, longitude from `tabTechnician Check In`
+			where checked_in_at is not null and (ifnull(latitude, 0) != 0 or ifnull(longitude, 0) != 0)
+		union all
+		select technician_id, closed_at, closed_latitude, closed_longitude from `tabTechnician Check In`
+			where closed_at is not null and (ifnull(closed_latitude, 0) != 0 or ifnull(closed_longitude, 0) != 0)"""):
+		if _is_place(flt(lat), flt(lng)) and (technician not in last or at > last[technician][0]):
+			last[technician] = (at, flt(lat), flt(lng))
+	on_duty = set(frappe.get_all("Technician Check In", filters={"kind": "Duty", "closed_at": ("is", "not set")},
+								 pluck="technician_id"))
+	for row in rows:
+		at, lat, lng = last.get(row.technician_id, (None, None, None))
+		row.update(at=str(at) if at else None, lat=lat, lng=lng, on_duty=row.technician_id in on_duty)
+	return rows
+
+
+@frappe.whitelist()
+def nearest_technicians(lat, lng):
+	"""Every technician, nearest first by straight-line km from their last known position to (lat, lng).
+	Those with no position come last, by name."""
+	_require_office()
+	here = (flt(lat), flt(lng))
+	rows = _technicians()
+	for row in rows:
+		row["km"] = round(straight_line_km(here, (row.lat, row.lng)), 1) if row.lat is not None else None
+	rows.sort(key=lambda r: (r["km"] is None, r["km"] or 0, (r.technician_name or "").lower()))
+	return rows
+
+
+@frappe.whitelist()
+def trip(points):
+	"""Straight-line km between consecutive (lat, lng) `points` (a JSON list), and their total."""
+	_require_office()
+	points = json.loads(points) if isinstance(points, str) else points or []
+	legs = [round(straight_line_km(points[i], points[i + 1]), 1) for i in range(len(points) - 1)]
+	return {"legs": legs, "total_km": round(sum(legs), 1) if legs else 0}
+
+
+# ---------------------------------------------------------------------------
+# assigning a group, through the desk's own paths
+# ---------------------------------------------------------------------------
+
+def _category(technician_category):
+	if not technician_category or not frappe.db.exists("Technician Category", technician_category):
+		frappe.throw(_("Pick the technician category. It sets what the technician is paid."))
+	return technician_category
+
+
+def _first_technician(job, technician, technician_category=None, **_kwargs):
+	"""The desk's Assign Technician (`sales_order.js` `assign_technician_prompt`), Sales or Service."""
+	from erpnext.selling.doctype.sales_order import sales_order as fork
+
+	from nhk.api.sales_order_lock import assert_operations
+
+	assert_operations()
+	assign = fork.assign_technician_service if job["kind"] == SERVICE else fork.assign_technician
+	assign(job["sales_order"], technician.name, technician.mobile_number, _category(technician_category),
+		   technician.name)
+	return _("Technician {0} assigned to {1}.").format(technician.name1 or technician.name, job["sales_order"])
+
+
+def _delivery(job, technician, technician_category=None, **_kwargs):
+	"""The desk's Ready for Delivery on an Approved rental, which names the technician."""
+	from erpnext.selling.doctype.sales_order import sales_order as fork
+
+	from nhk.api.sales_order_lock import assert_operations
+
+	assert_operations()
+	fork.make_ready_for_delivery(job["sales_order"], technician.name, technician.mobile_number, technician.name,
+								 _category(technician_category))
+	return _("Technician {0} assigned to {1}.").format(technician.name1 or technician.name, job["sales_order"])
+
+
+def _pickup(job, technician, pickup_category=None, pickup_date=None, slot=None, **_kwargs):
+	"""The desk's Assign Pickup (`sales_order.js` `prompt_assign_pickup`)."""
+	from nhk.api.pickup import assign_pickup_for_order
+
+	result = assign_pickup_for_order(job["sales_order"], technician.name, pickup_date=pickup_date or None,
+									 slot=slot or None, technician_category=pickup_category or None)
+	return _("Pickup {0} assigned to {1}.").format(result["name"], technician.name1 or technician.name)
+
+
+def _reassign(job, technician, **_kwargs):
+	"""The desk's Reassign on a visit (`nhk_desk.js`), without `force`."""
+	from nhk.api.assignment import reassign_visit
+
+	result = reassign_visit(job["visit"], technician.name)
+	if not result["moved"]:
+		frappe.throw(_("Visit {0} is already with {1}.").format(job["visit"], technician.name1 or technician.name))
+	return _("Visit {0} moved to {1}.").format(job["visit"], technician.name1 or technician.name)
+
+
+_ASSIGNERS = {FIRST_TECHNICIAN: _first_technician, DELIVERY: _delivery, PICKUP_ORDER: _pickup, REASSIGN: _reassign}
+
+
+@frappe.whitelist()
+def assign(job_ids, technician_id, technician_category=None, pickup_category=None, pickup_date=None, slot=None):
+	"""Give every job in `job_ids` (a JSON list of `jobs` ids) to one technician, in order.
+
+	Each job goes through its own existing path (`_ASSIGNERS`) and is committed on its own, so one that is
+	refused -- no longer waiting, someone already arrived, no category -- leaves the others alone. Returns
+	`results`: `id`, `ok`, `message` for each.
+	"""
+	_require_office()
+	ids = _list(job_ids)
+	technician = ops._technician(technician_id)
+	technician.mobile_number = frappe.db.get_value("Technician Details", technician.name, "mobile_number")
+	current = {j["id"]: j for j in _jobs(ids=ids)}
+	options = {"technician_category": technician_category, "pickup_category": pickup_category,
+			   "pickup_date": pickup_date, "slot": slot}
+
+	# Each job is its own transaction: a refused one is rolled back alone, and the fork's paths start one with
+	# `frappe.db.begin()`, which refuses to run over writes not yet committed.
+	frappe.db.commit()
+	results = []
+	for job_id in ids:
+		job = current.get(job_id)
+		try:
+			if not job:
+				frappe.throw(_("{0} is no longer waiting for a technician.").format(job_id.split(":", 1)[-1]))
+			if not job["assignable"]:
+				frappe.throw(_("{0} has already arrived at {1}. Move it from the desk.").format(
+					job["technician_name"] or job["technician_id"], job["visit"]))
+			message = _ASSIGNERS[job["assign_by"]](job, technician, **options)
+			frappe.db.commit()
+			results.append({"id": job_id, "ok": True, "message": message})
+		except Exception as exc:
+			frappe.db.rollback()
+			if not isinstance(exc, (frappe.ValidationError, frappe.PermissionError)):
+				frappe.log_error(title="Technician Planner: assign failed", message=frappe.get_traceback())
+			results.append({"id": job_id, "ok": False, "message": frappe.utils.strip_html(cstr(exc)) or _("Not assigned.")})
+		finally:
+			# The fork's share and throw leave messages for the desk to pop up; the page shows `results`.
+			frappe.clear_messages()
+	return {"results": results}
