@@ -9,6 +9,8 @@ browser through `frappe.desk.reportview.get_list`; these tests make the same cal
 with the fields the shipped script asks for, as the people who open the page. What
 the table shows (PCC Remarks beside the Sales Order ID, tabs, search) is checked in
 a browser, not here: see desk-check-draft-orders.js in the ticket 06 evidence.
+Which category a draft falls in and which tabs the block shows (V3 ticket 31) are
+tested with node in draft_orders_tabs.test.js, beside this file.
 
 The install tests delete the two records and sync the fixtures again, as a
 fresh site's migrate would: run them only on a test site.
