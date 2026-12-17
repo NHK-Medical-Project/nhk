@@ -263,6 +263,76 @@ def test_a_visit_marked_done_in_the_desk_tells_the_sales_person_once(cleanup):
 
 	saved = _saved(cleanup, "Technician Visit Entry", visit)
 	assert set(saved) == {user} and saved[user].data["event"] == "visit_completed", saved
+	assert saved[user].subject.startswith("Technician visit done · "), saved[user].subject
+
+
+# --------------------------------------------------------------------------
+# no "Delivery" in what anyone is told (the owner, 16 Dec; V3 ticket 32)
+# --------------------------------------------------------------------------
+
+def _no_delivery(*texts):
+	for text in texts:
+		assert "deliver" not in text.lower(), text
+
+
+def test_a_done_visit_of_any_type_says_technician_visit_done(cleanup):
+	"""The title was the visit's status, so a Delivery read "Delivered · <patient>". Every type now reads the
+	same, and the body still names the order, the Technician and the Item."""
+	from test_staff_api import _visit
+
+	from nhk.api import notify
+	from nhk.api.visits import COMPLETION_STATUS
+
+	user = _sales_person_only()
+	order = _submit(cleanup, user)
+	visit = _visit(cleanup, sales_order=order)
+	frappe.db.commit()
+
+	for type_, status in COMPLETION_STATUS.items():
+		frappe.db.set_value("Technician Visit Entry", visit, {"type": type_, "status": status,
+			"patient_name": "Meera Iyer", "technician_name": "Ravi Kumar"}, update_modified=False)
+		title, body, data = notify.visit_completed_message(visit)
+		assert title == "Technician visit done · Meera Iyer", (type_, title)
+		lines = body.split("\n")
+		assert lines[0] == "Sales Order: %s" % order and lines[1] == "Technician: Ravi Kumar", (type_, body)
+		assert lines[2].startswith("Item: ") and len(lines) == 3, (type_, body)
+		_no_delivery(title, body)
+		assert (data["title"], data["body"], data["type"]) == (title, body, type_), data
+
+
+def test_a_new_delivery_job_is_a_technician_job(cleanup):
+	"""The technician's own alert named the visit type: "New Delivery job · …". The data keeps the type."""
+	from test_staff_api import _visit
+
+	from nhk.api import notify
+
+	visit = _visit(cleanup, response="Pending", type_="Delivery")
+	title, body, data = notify.assignment_message(visit)
+	assert title.startswith("New Technician job · "), title
+	_no_delivery(title, body)
+	assert data["type"] == "Delivery" and data["title"] == title, data
+
+	frappe.db.set_value("Technician Visit Entry", visit, "type", "Pickup", update_modified=False)
+	assert notify.assignment_message(visit)[0].startswith("New Pickup job · ")
+
+
+def test_the_office_hears_a_technician_visit_accepted_or_rejected(cleanup):
+	"""The desk's accept / reject alert named the type too: "Ravi accepted Asha (Delivery)"."""
+	from test_staff_api import _visit
+
+	from nhk.api import notify
+	from nhk.api.guards import RESPONSE_ACCEPTED, RESPONSE_REJECTED
+
+	visit = _visit(cleanup, response="Pending", type_="Delivery")
+	frappe.db.commit()
+	with _Captured() as captured:
+		notify._tell_office(visit, RESPONSE_ACCEPTED, None, PILOT_USER)
+		notify._tell_office(visit, RESPONSE_REJECTED, "Too far", PILOT_USER)
+
+	subjects = [a["subject"] for a in captured.office]
+	assert len(subjects) == 2, subjects
+	assert all("(Technician)" in s for s in subjects), subjects
+	_no_delivery(*subjects)
 
 
 def test_an_open_visit_saved_tells_nobody(cleanup):
