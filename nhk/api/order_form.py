@@ -45,6 +45,7 @@ Logged in, a sales person follows their orders through the Sales Person API
 from this module in V3.
 """
 
+import re
 import secrets
 
 import frappe
@@ -423,7 +424,8 @@ def email_copy(name):
 
 	Recipients are *Sales Order Email Notification CC* (enabled Users only), sent
 	from its *Email Account* (else the default outgoing one). The body holds every
-	answer; the order's print is attached as a PDF.
+	answer; the order's print is attached as a PDF. Subject and PDF name are the patient and "Order" or "Sleep
+	Study" (`_copy_title`, V3 ticket 37); the order number is only in the link to the order.
 
 	**One mail, everyone in To, one SMTP send** (user, 2026-11-20). Not the Email
 	Queue: it sends a multi-recipient mail as one SMTP send per recipient, all with
@@ -442,12 +444,13 @@ def email_copy(name):
 	frappe.set_user("Administrator")
 	order = frappe.get_doc(ORDER, name)
 	account = _email_account(settings)
+	title = _copy_title(order)
 	mail = get_email(
 		recipients,
 		sender=account.default_sender,
-		subject=_("Order form {0}: {1} for {2}").format(order.name, order.custom_of_kind, order.custom_of_patient_name),
+		subject=title,
 		msg=_copy_body(order),
-		attachments=_copy_pdf(order),
+		attachments=_copy_pdf(order, title),
 		email_account=account,
 		expose_recipients="header",
 	)
@@ -474,12 +477,36 @@ def _smtp_send(account, recipients, message):
 		server.quit()
 
 
+def _copy_title(order):
+	"""The copy's subject and its PDF's name: the patient, then "Sleep Study" or "Order" (V3 ticket 37).
+
+	The client files these mails under Gmail labels on those two words. With form answers, the form's test
+	decides: Sleep Study Test (the Sleep Study Form, or Diagnostic Study → Sleep Study Test; an order raised in
+	the app with `draft_from_order` stores the same answers) is a Sleep Study, every other request (Rent,
+	Purchase, Titration / CPAP Trial, Nursing / Caretaker, ABPM, Holter) an Order, even once the office has
+	submitted it. Without, the rule the app's order labels and the Draft Orders tabs use
+	(`nhk.api.revenue.kinds_of`): a sleep study item makes it a Sleep Study. The order number is not in it.
+	Words are not translated: the labels match them as written.
+	"""
+	if order.custom_of_kind:
+		sleep_study = order.custom_of_test == SLEEP_STUDY
+	else:
+		from nhk.api.revenue import kinds_of
+		from nhk.nhk.report.sales_person_doctor_monthly import sales_person_doctor_monthly as report
+
+		sleep_study = kinds_of([order.name])[order.name] == report.SLEEP_STUDY
+	kind = "Sleep Study" if sleep_study else "Order"
+	patient = " ".join(cstr(order.custom_of_patient_name or order.customer_name).split())
+	return f"{patient} {kind}" if patient else kind
+
+
 def _copy_body(order):
-	"""Every answer of the *Order Form* tab, in the tab's order, escaped: the form is public."""
+	"""Every answer of the *Order Form* tab, in the tab's order, escaped: the form is public. No order number
+	(V3 ticket 37); the link to the order carries it."""
 	from frappe.utils import escape_html
 	from frappe.utils.formatters import format_value
 
-	rows = [(_("Order"), order.name), (_("Sales Person"), order.sales_person)]
+	rows = [(_("Sales Person"), order.sales_person)]
 	for df in order.meta.fields:
 		value = order.get(df.fieldname)
 		if df.fieldname.startswith("custom_of_") and df.fieldtype not in frappe.model.no_value_fields and value:
@@ -495,20 +522,26 @@ def _copy_body(order):
 		f"<p><a href='{link}'>{_('Open the order')}</a></p>")
 
 
-def _copy_pdf(order):
-	"""The order's print as a PDF: NHK's format, else Standard, else none (the body holds every answer).
+#: What a file name cannot hold on the office's computers; each run of them becomes a space.
+NOT_IN_FILE_NAMES = re.compile(r'[\\/:*?"<>|\x00-\x1f]+')
 
-	The Rental format needs the rental period, which the office sets after the draft.
+
+def _copy_pdf(order, title):
+	"""The order's NHK print as a PDF named `title`, else none (the body holds every answer).
+
+	Neither NHK print shows the order number (patch `nhk_prints_without_order_number`, V3 ticket 37), and the
+	Rental print prints a draft with no rental period yet. Frappe's Standard print is never attached instead: it
+	heads every page with the order number.
 	"""
-	for print_format in (PRINT_FORMATS.get(order.order_type, DEFAULT_PRINT_FORMAT), "Standard"):
-		try:
-			pdf = frappe.get_print(ORDER, order.name, print_format, doc=order, as_pdf=True, no_letterhead=1)
-		except Exception:
-			continue
-		return [{"fname": f"{order.name}.pdf", "fcontent": pdf}]
-	frappe.log_error(title="Order form copy: print failed", message=frappe.get_traceback(),
-		reference_doctype=ORDER, reference_name=order.name)
-	return []
+	try:
+		pdf = frappe.get_print(ORDER, order.name, PRINT_FORMATS.get(order.order_type, DEFAULT_PRINT_FORMAT),
+			doc=order, as_pdf=True, no_letterhead=1)
+	except Exception:
+		frappe.log_error(title="Order form copy: print failed", message=frappe.get_traceback(),
+			reference_doctype=ORDER, reference_name=order.name)
+		return []
+	name = " ".join(NOT_IN_FILE_NAMES.sub(" ", title).split()) or "Order"
+	return [{"fname": f"{name}.pdf", "fcontent": pdf}]
 
 
 def _read(form):
