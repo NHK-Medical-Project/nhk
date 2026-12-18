@@ -1,0 +1,26 @@
+.nhk-tp { display: flex; gap: var(--padding-md); padding: var(--padding-sm) 0; height: calc(100vh - 190px); min-height: 520px; }
+.nhk-tp-map { flex: 1; min-width: 0; border-radius: var(--border-radius-md); border: 1px solid var(--border-color); }
+.nhk-tp-side { width: 370px; flex-shrink: 0; overflow-y: auto; display: flex; flex-direction: column; gap: var(--padding-sm); }
+.nhk-tp-card { border: 1px solid var(--border-color); border-radius: var(--border-radius-md); padding: var(--padding-sm) var(--padding-md); background: var(--card-bg); }
+.nhk-tp-card h6 { margin: 0 0 6px; font-weight: 600; font-size: var(--text-sm); color: var(--heading-color); }
+.nhk-tp-muted { color: var(--text-muted); font-size: var(--text-xs); }
+.nhk-tp-row { display: flex; justify-content: space-between; gap: 8px; padding: 4px 0; border-bottom: 1px dashed var(--border-color); font-size: var(--text-sm); }
+.nhk-tp-row:last-child { border-bottom: none; }
+.nhk-tp-row .nhk-tp-km { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.nhk-tp-leg { color: var(--text-muted); font-size: var(--text-xs); padding: 0 0 0 18px; }
+.nhk-tp-stop { cursor: pointer; }
+.nhk-tp-stop .nhk-tp-x { cursor: pointer; color: var(--text-muted); }
+.nhk-tp-total { font-weight: 600; padding-top: 6px; }
+.nhk-tp-dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 6px; vertical-align: middle; }
+.nhk-tp-dot.muted { opacity: 0.35; }
+.nhk-tp-dot.approx { border: 1px dashed #111; }
+.nhk-tp-legend { background: rgba(255, 255, 255, 0.92); padding: 6px 10px; border-radius: 6px; font-size: 12px; line-height: 1.7; color: #222; box-shadow: 0 1px 4px rgba(0, 0, 0, 0.2); }
+.nhk-tp-tech div { background: #111827; color: #fff; border: 2px solid #fff; border-radius: 4px; font-size: 10px; font-weight: 700; width: 26px; height: 20px; line-height: 16px; text-align: center; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.5); }
+.nhk-tp-office div { background: #7c3aed; color: #fff; border: 2px solid #fff; border-radius: 50%; font-size: 9px; font-weight: 700; width: 30px; height: 30px; line-height: 26px; text-align: center; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.5); }
+.nhk-tp-popup { font-size: 12px; line-height: 1.5; min-width: 220px; }
+.nhk-tp-popup b { font-size: 13px; }
+.nhk-tp-popup .nhk-tp-approx { color: #b45309; }
+.nhk-tp-select-on { background: var(--primary) !important; color: #fff !important; }
+.nhk-tp-results td { padding: 4px 8px; vertical-align: top; }
+/* While Shift is held or Select pins is on, clicks pick pins: nothing on the page is text-selectable. */
+.nhk-tp-shift, .nhk-tp-shift *, .nhk-tp-picking, .nhk-tp-picking * { user-select: none; -webkit-user-select: none; }
