@@ -10,9 +10,14 @@ Employee → User on the snapshot); every order and customer a test makes is
 deleted afterwards, and every token it changes is put back.
 """
 
+import contextlib
 import email
 import email.policy
+import http.server
+import io
+import os
 import sys
+import threading
 import uuid
 
 import frappe
@@ -536,6 +541,45 @@ class _Settings:
 		self.sales_order_email_notification_cc = [frappe._dict(user=u) for u in users]
 
 
+class _SiteFiles(http.server.SimpleHTTPRequestHandler):
+	"""Serves what a print links to, as the site's web server does: `/assets/` from the bench, `/files/` from the
+	site's public files. Anything else is not found."""
+
+	assets = files = ""
+
+	def translate_path(self, path):
+		path = path.split("?", 1)[0].split("#", 1)[0]
+		for prefix, root in (("/assets/", self.assets), ("/files/", self.files)):
+			if path.startswith(prefix) and ".." not in path:
+				return os.path.join(root, path[len(prefix):])
+		return ""
+
+	def log_message(self, *args):
+		pass
+
+
+@contextlib.contextmanager
+def _image_host():
+	"""The site's address while a copy is made, for the print's stylesheet and images.
+
+	A print's `/assets/` and `/files/` links are made absolute with the site's address, and wkhtmltopdf refuses
+	to print when that host does not resolve (nhk-test.local does not). A local server with the same files
+	stands in for the site. Needs wkhtmltopdf on the PATH (known issue 25).
+	"""
+	handler = type("Handler", (_SiteFiles,), {"assets": os.path.abspath(os.path.join(frappe.local.sites_path,
+		"assets")), "files": os.path.abspath(frappe.get_site_path("public", "files"))})
+	server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+	threading.Thread(target=server.serve_forever, daemon=True).start()
+	host_name = frappe.local.conf.get("host_name")
+	frappe.local.conf.host_name = "http://127.0.0.1:%s" % server.server_address[1]
+	try:
+		yield
+	finally:
+		frappe.local.conf.host_name = host_name
+		server.shutdown()
+		server.server_close()
+
+
 def _copy_with(users, name):
 	from nhk.api import order_form
 
@@ -544,11 +588,27 @@ def _copy_with(users, name):
 	frappe.get_single = lambda doctype: settings if doctype == "Admin Settings" else get_single(doctype)
 	SENT.clear()
 	try:
-		order_form.email_copy(name)
+		with _image_host():
+			order_form.email_copy(name)
 	finally:
 		frappe.get_single = get_single
 		frappe.set_user("Administrator")
 	return list(SENT)
+
+
+def _copy_of(name, users=None):
+	"""The office's copy of order `name`, as the mail it would send: (mail, its HTML body, its attachments)."""
+	(sent,) = _copy_with(users or _sales_users(1), name)
+	mail = email.message_from_string(sent.message, policy=email.policy.default)
+	return mail, mail.get_body(("html",)).get_content(), list(mail.iter_attachments())
+
+
+def _pdf_text(attachment):
+	from pypdf import PdfReader
+
+	content = attachment.get_content()
+	assert content[:4] == b"%PDF", attachment.get_filename()
+	return "\n".join(page.extract_text() for page in PdfReader(io.BytesIO(content)).pages)
 
 
 def test_a_submission_queues_the_office_copy(cleanup):
@@ -575,7 +635,7 @@ def test_the_copy_goes_to_the_admin_settings_recipients_with_every_answer(cleanu
 	account = frappe.get_doc("Email Account", frappe.get_single("Admin Settings").email_account)
 	assert sent.account.name == account.name
 	assert mail["From"].addresses[0].addr_spec == account.email_id, mail["From"]
-	assert name in mail["Subject"] and "Rent" in mail["Subject"], mail["Subject"]
+	assert mail["Subject"] == "<b>Copy</b> Test Order", mail["Subject"]
 	assert mail["Message-Id"], "Gmail needs a Message-Id"
 	body = mail.get_body(("html",)).get_content()
 	for text in ("&lt;b&gt;Copy&lt;/b&gt; Test", "Dr Test, Test Hospital", "Rent: Oxygen Concentrator, 7 days",
@@ -583,7 +643,9 @@ def test_the_copy_goes_to_the_admin_settings_recipients_with_every_answer(cleanu
 		assert text in body, text
 	assert "<b>Copy</b>" not in body, "the public form's input must be escaped"
 	(pdf,) = list(mail.iter_attachments())
-	assert pdf.get_filename() == name + ".pdf" and pdf.get_content()[:4] == b"%PDF", pdf.get_filename()
+	# A file name cannot hold < > / and the like: they become spaces.
+	assert pdf.get_filename() == "b Copy b Test Order.pdf", pdf.get_filename()
+	assert pdf.get_content()[:4] == b"%PDF"
 	notes = frappe.get_all("Comment", filters={"reference_doctype": "Sales Order", "reference_name": name,
 		"comment_type": "Info"}, pluck="content")
 	assert any(all(e in n for e in expected) for n in notes), notes
@@ -593,6 +655,140 @@ def test_no_recipients_or_no_order_sends_nothing(cleanup):
 	name = _submit(cleanup, _sales_users(1)[0])
 	assert _copy_with([], name) == []
 	assert _copy_with([_sales_users(1)[0]], "SAL-ORD-NO-SUCH-ORDER") == []
+
+
+# The copy names the patient and the kind, never the order number (V3 ticket 37, client 18 Dec): the office
+# sorts these mails into Gmail labels on "Order" and "Sleep Study".
+
+
+def test_the_copy_is_the_patients_order_with_no_order_number_but_the_link(cleanup):
+	from nhk.api import order_form
+
+	name = _submit(cleanup, _sales_users(1)[0], patient_name="Sandeep  Copy Test")
+	mail, body, attachments = _copy_of(name)
+
+	assert mail["Subject"] == "Sandeep Copy Test Order", mail["Subject"]
+	link = "/app/sales-order/" + name
+	assert link in body and "Open the order" in body, "the link to the order stays"
+	assert name not in body.replace(link, ""), body
+	assert "Sales Person" in body and "Sandeep" in body, body
+	(pdf,) = attachments
+	assert pdf.get_filename() == "Sandeep Copy Test Order.pdf", pdf.get_filename()
+	text = _pdf_text(pdf)
+	assert name not in text, text
+	# A Rent request prints on the Rental print, which names the patient (the form's patient is the Customer).
+	assert frappe.db.get_value("Sales Order", name, "order_type") == "Rental"
+	assert order_form.DEFAULT_PRINT_FORMAT == "Nhk Rental Order" and "Sandeep" in text, text
+
+
+def test_a_sleep_study_is_titled_sleep_study_and_every_other_request_order(cleanup):
+	user = _sales_users(1)[0]
+	sleep = _submit(cleanup, user, **_sleep_study(patient_name="Sandeep Sleep"))
+	mail, _body, (pdf,) = _copy_of(sleep)
+	assert mail["Subject"] == "Sandeep Sleep Sleep Study", mail["Subject"]
+	assert pdf.get_filename() == "Sandeep Sleep Sleep Study.pdf", pdf.get_filename()
+	assert sleep not in _pdf_text(pdf)
+
+	others = {
+		"Purchase": {"kind": "Purchase", "purchase": ["Auto CPAP"]},
+		"Titration": {"kind": "Titration / CPAP Trial", "titration_days": "2 Days"},
+		"Nursing": {"kind": "Nursing / Caretaker"},
+		"ABPM": {"kind": "Diagnostic Study", "test": "ABPM Test (24 hrs)", "height": "170 cm", "weight": "80 kg"},
+		"Holter": {"kind": "Diagnostic Study", "test": "Holter Test", "height": "170 cm", "weight": "80 kg"},
+	}
+	for label, request in others.items():
+		name = _submit(cleanup, user, patient_name="Sandeep " + label, rent=[], **request)
+		mail, _body, (pdf,) = _copy_of(name)
+		assert mail["Subject"] == "Sandeep %s Order" % label, (label, mail["Subject"])
+		assert pdf.get_filename() == "Sandeep %s Order.pdf" % label, (label, pdf.get_filename())
+		assert name not in _pdf_text(pdf), label
+
+
+def test_with_form_answers_the_forms_test_decides_whatever_the_order_became(cleanup):
+	"""`kinds_of` reads the form's test on drafts only, and a renewal first; the copy follows the form."""
+	sleep = _submit(cleanup, _sales_users(1)[0], **_sleep_study(patient_name="Sandeep Renewed"))
+	earlier = frappe.get_all("Sales Order", filters={"docstatus": 1}, limit=1, pluck="name")[0]
+	frappe.db.set_value("Sales Order", sleep, "previous_order_id", earlier, update_modified=False)
+	mail, _body, _attachments = _copy_of(sleep)
+	assert mail["Subject"] == "Sandeep Renewed Sleep Study", mail["Subject"]
+
+
+def test_an_order_raised_from_the_app_is_titled_by_its_own_request(cleanup):
+	"""`new_order_from` (`draft_from_order`) stores the request's answers as the form does, so its test
+	decides."""
+	from nhk.api import order_form
+
+	user = _sales_users(1)[0]
+	source = _submit(cleanup, user, patient_name="Sandeep From App")
+	sales_person = current_sales_person(user)
+	requests = (
+		({"kind": "Diagnostic Study", "test": "Sleep Study Test"}, "Sandeep From App Sleep Study"),
+		({"kind": "Purchase", "purchase": ["Bipap"]}, "Sandeep From App Order"),
+	)
+	for request, title in requests:
+		new = order_form.draft_from_order(frappe.get_doc("Sales Order", source), request, sales_person).name
+		cleanup.add("Sales Order", new)
+		mail, body, (pdf,) = _copy_of(new)
+		assert mail["Subject"] == title, mail["Subject"]
+		assert pdf.get_filename() == title + ".pdf", pdf.get_filename()
+		assert new not in body.replace("/app/sales-order/" + new, "") and new not in _pdf_text(pdf)
+
+
+def test_an_order_with_no_form_answers_is_a_sleep_study_by_its_items(cleanup):
+	"""The same rule as the app's order labels and the Draft Orders tabs (`nhk.api.revenue.kinds_of`): a desk
+	order with a sleep study item is a Sleep Study. The copy only reads the order, but notes on it that it
+	went."""
+	from nhk.api.revenue import kinds_of
+	from nhk.nhk.report.sales_person_doctor_monthly import sales_person_doctor_monthly as report
+
+	desk = frappe.db.sql(
+		"""select name, customer_name from `tabSales Order`
+		where docstatus = 1 and coalesce(custom_of_kind, '') = '' and coalesce(customer_name, '') != ''
+			and order_type = 'Rental'
+		order by creation desc limit 200""",
+		as_dict=True,
+	)
+	kinds = kinds_of([o.name for o in desk])
+	sleep = next((o for o in desk if kinds[o.name] == report.SLEEP_STUDY), None)
+	rental = next((o for o in desk if kinds[o.name] == report.RENTAL), None)
+	assert sleep and rental, "the snapshot needs a recent submitted desk sleep study and a desk rental"
+	before = {o.name: _comments_on(o.name) for o in (sleep, rental)}
+	try:
+		for order, word in ((sleep, "Sleep Study"), (rental, "Order")):
+			mail, _body, attachments = _copy_of(order.name)
+			assert mail["Subject"] == "%s %s" % (" ".join(order.customer_name.split()), word), mail["Subject"]
+	finally:
+		for order in (sleep, rental):
+			for comment in _comments_on(order.name) - before[order.name]:
+				frappe.delete_doc("Comment", comment, ignore_permissions=True, force=True)
+		frappe.db.commit()
+
+
+def _comments_on(order):
+	return set(frappe.get_all("Comment", filters={"reference_doctype": "Sales Order", "reference_name": order},
+		pluck="name"))
+
+
+def test_when_the_print_fails_the_copy_goes_without_a_pdf_and_never_falls_back_to_standard(cleanup):
+	"""Frappe's Standard print heads every page with the order number, so it is never attached instead."""
+	name = _submit(cleanup, _sales_users(1)[0], patient_name="Sandeep No Print")
+	get_print, asked = frappe.get_print, []
+
+	def failing(doctype, docname, print_format=None, *args, **kwargs):
+		asked.append(print_format)
+		raise frappe.ValidationError("print failed")
+
+	logs = set(frappe.get_all("Error Log", pluck="name"))
+	frappe.get_print = failing
+	try:
+		mail, body, attachments = _copy_of(name)
+	finally:
+		frappe.get_print = get_print
+		for log in set(frappe.get_all("Error Log", pluck="name")) - logs:
+			cleanup.add("Error Log", log)
+	assert attachments == [] and asked == ["Nhk Rental Order"], (attachments, asked)
+	assert mail["Subject"] == "Sandeep No Print Order" and "Sandeep No Print" in body
+	assert frappe.get_all("Error Log", filters={"name": ("not in", list(logs) or [""]), "reference_name": name})
 
 
 
