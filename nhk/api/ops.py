@@ -8,6 +8,10 @@ laptop. The Office tab lets an `NHK Admin` do it from the phone (bench spec
 Every endpoint here starts with `require_office`, then calls the function the
 desk already uses, so the desk's own permission checks still run behind it.
 
+The gate and the tab differ (V3 ticket 35): `require_office` is the role
+(`holds_office_role`); `whoami`'s `is_office`, which shows the tab, also leaves
+out a Sales Person (PCC) who holds the role (`is_office`).
+
 Why the gate is the `NHK Admin` role and not `share` on Technician Visit Entry,
 which is what "the office" means on the desk (`nhk.api.assignment.reassign_visit`):
 `share` is also held by `System Manager`, and the phone is meant to be the
@@ -39,8 +43,8 @@ class NotOffice(frappe.PermissionError):
 	"""The session user does not hold `NHK Admin`."""
 
 
-def is_office(user: str | None = None) -> bool:
-	"""Whether `user` (the session user by default) may use the Office tab.
+def holds_office_role(user: str | None = None) -> bool:
+	"""Whether `user` (the session user by default) holds `NHK Admin`: the gate on every endpoint here.
 
 	Administrator is refused, as `current_technician` refuses it: it is not a
 	person in the office, and letting it through would make every test of the
@@ -52,8 +56,20 @@ def is_office(user: str | None = None) -> bool:
 	return OFFICE_ROLE in frappe.get_roles(user)
 
 
+def is_office(user: str | None = None) -> bool:
+	"""Whether the app shows `user` the Office tab: `NHK Admin`, and not a Sales Person (PCC).
+
+	11 of the 17 Sales Persons on live hold `NHK Admin`, as their desk permission. The owner (18 Dec, V3
+	ticket 35) hid the Office tab from them, with no new role and no role changed. A Sales Person is
+	`whoami`'s `is_sales_person` (`sales_person_of`). Only what the app is told changes: the endpoints'
+	gate stays `holds_office_role`, and the desk is untouched.
+	"""
+	user = user or frappe.session.user
+	return holds_office_role(user) and not sales_person_of(user)
+
+
 def require_office() -> None:
-	if not is_office():
+	if not holds_office_role():
 		frappe.throw(_("Only {0} users can do this from the app.").format(OFFICE_ROLE), NotOffice)
 
 

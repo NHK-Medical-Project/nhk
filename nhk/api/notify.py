@@ -15,7 +15,8 @@ muted by `frappe.flags.nhk_mute_notifications` (the test harness):
 * `task_assigned` -- a Task was assigned to a Sales Person: to them
   (`nhk.api.request_queue.assign_to_sales_person`).
 * `urgent_request` -- a Request of a type with the Urgent check was raised: to
-  every enabled NHK Admin (`nhk.overrides.task`).
+  every enabled NHK Admin who is not a Sales Person, as the Office tab
+  (`nhk.overrides.task`; V3 ticket 35).
 
 V3 ticket 30 (the owner, 17 Dec) adds three for the Sales Person:
 
@@ -196,7 +197,7 @@ def _one_line(text):
 
 
 # ---------------------------------------------------------------------------
-# to a Sales Person, and to the NHK Admins (V3 ticket 15)
+# to a Sales Person, and to the NHK Admins who are not Sales Persons (V3 tickets 15, 35)
 # ---------------------------------------------------------------------------
 
 
@@ -213,7 +214,8 @@ def task_assigned(task_name, user):
 
 
 def on_task_insert(task):
-	"""A new Task (`nhk.overrides.task`): a Request of an Urgent type alerts every NHK Admin."""
+	"""A new Task (`nhk.overrides.task`): a Request of an Urgent type alerts every NHK Admin who is not a Sales
+	Person (`_nhk_admins`)."""
 	from nhk.api.request_queue import urgent_types
 	from nhk.api.sales_person import REQUEST_TYPE_FIELD
 
@@ -284,14 +286,19 @@ def reminders_due():
 
 
 def _nhk_admins():
-	"""Every enabled login holding NHK Admin. Each gets it on the notifications page; those with no device
-	get no push."""
-	return frappe.db.sql(
+	"""Every enabled login holding NHK Admin that is not a Sales Person. The urgent Request alert opens the
+	Office tab's queue, and a Sales Person (PCC) holding NHK Admin has no Office tab (`nhk.api.ops.is_office`,
+	V3 ticket 35), so is not told. Each gets it on the notifications page; those with no device get no push.
+	Not `is_office` itself: that refuses Administrator, which keeps whatever it was told before."""
+	from nhk.api.sales_person import sales_person_of
+
+	admins = frappe.db.sql(
 		"""select distinct hr.parent from `tabHas Role` hr join `tabUser` u on u.name = hr.parent
 		where hr.parenttype = 'User' and hr.role = 'NHK Admin' and u.enabled = 1
 		order by hr.parent""",
 		pluck=True,
 	)
+	return [user for user in admins if not sales_person_of(user)]
 
 
 def alert(event, name, users, **context):
@@ -391,7 +398,7 @@ def task_assigned_message(task_name, assigned_by=None):
 
 
 def urgent_request_message(task_name):
-	"""What the NHK Admins are told when an urgent Request is raised."""
+	"""What the NHK Admins (`_nhk_admins`) are told when an urgent Request is raised."""
 	task = _task(task_name)
 	who = task.raised_by or get_fullname(task.owner)
 	title = _("{0} from {1}").format(_(task.request_type), who)
