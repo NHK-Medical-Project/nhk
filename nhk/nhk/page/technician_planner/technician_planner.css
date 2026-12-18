@@ -22,3 +22,5 @@
 .nhk-tp-popup .nhk-tp-approx { color: #b45309; }
 .nhk-tp-select-on { background: var(--primary) !important; color: #fff !important; }
 .nhk-tp-results td { padding: 4px 8px; vertical-align: top; }
+/* While Shift is held or Select pins is on, clicks pick pins: nothing on the page is text-selectable. */
+.nhk-tp-shift, .nhk-tp-shift *, .nhk-tp-picking, .nhk-tp-picking * { user-select: none; -webkit-user-select: none; }

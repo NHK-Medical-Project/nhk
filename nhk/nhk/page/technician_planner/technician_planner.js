@@ -107,6 +107,30 @@ nhk.TechnicianPlanner = class TechnicianPlanner {
 		this.select_mode = !this.select_mode;
 		this.$select.toggleClass("nhk-tp-select-on", this.select_mode);
 		this.$select.text(this.select_mode ? __("Selecting: click pins") : __("Select pins"));
+		this.$body.toggleClass("nhk-tp-picking", this.select_mode);
+		this.clear_text_selection();
+	}
+
+	// Shift-click and Select pins pick pins, never text (owner, 18 Dec). A Shift+click makes the browser extend the
+	// text selection from wherever the last click was to the pin: the mousedown that starts it is cancelled over the
+	// map (in the capture phase, before Leaflet sees it; Leaflet's own drag does not need it), any selection left is
+	// dropped, and while Shift is held or Select pins is on nothing on the page can be selected. Without Shift, text
+	// in popups and the side panel selects as usual. Leaflet's Shift+drag box zoom is off (`boxZoom: false`).
+	guard_text_selection() {
+		this.$body.find(".nhk-tp-map")[0].addEventListener("mousedown", (e) => {
+			if (e.shiftKey || this.select_mode) {
+				e.preventDefault();
+				this.clear_text_selection();
+			}
+		}, true);
+		const shift = (e) => this.$body.toggleClass("nhk-tp-shift", !!e.shiftKey);
+		$(document).off(".nhk_tp").on("keydown.nhk_tp keyup.nhk_tp", shift);
+		$(window).off(".nhk_tp").on("blur.nhk_tp", () => this.$body.removeClass("nhk-tp-shift"));
+	}
+
+	clear_text_selection() {
+		const selection = window.getSelection && window.getSelection();
+		selection && selection.rangeCount && selection.removeAllRanges();
 	}
 
 	// ---- the map ---------------------------------------------------------------
@@ -121,6 +145,7 @@ nhk.TechnicianPlanner = class TechnicianPlanner {
 		this.people = L.layerGroup().addTo(this.map);
 		this.line = L.layerGroup().addTo(this.map);
 		this.add_legend();
+		this.guard_text_selection();
 	}
 
 	add_legend() {
@@ -282,6 +307,7 @@ nhk.TechnicianPlanner = class TechnicianPlanner {
 		const shift = e.originalEvent && e.originalEvent.shiftKey;
 		if (this.select_mode || shift) {
 			this.markers[job.id].closePopup();
+			this.clear_text_selection();
 			this.toggle(job.id);
 		}
 		this.show_detail(job);
