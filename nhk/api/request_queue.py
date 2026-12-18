@@ -48,7 +48,7 @@ OPEN_STATUSES = ("Open", "Overdue", "Working", "Pending Review")
 
 def urgent_types():
 	"""The Request Types with the Urgent check (owner, ticket 13): urgent wherever the queue is shown and counted
-	(spec stories 62 and 69), and alerted to every NHK Admin when raised (`nhk.api.notify`). Urgent call is
+	(spec stories 62 and 69), and alerted to every NHK Admin who is not a Sales Person when raised (`nhk.api.notify._nhk_admins`). Urgent call is
 	ticked once by `nhk.patches.v3_0.mark_urgent_call_urgent`; afterwards the desk decides."""
 	return set(frappe.get_all(REQUEST_TYPE, filters={"urgent": 1}, pluck="name"))
 

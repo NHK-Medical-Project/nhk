@@ -11,7 +11,7 @@ set: one they had started would lose In Progress. So `update_status` does
 nothing on either; on every other Task it is ERPNext's unchanged. ERPNext is not
 edited and the job still runs.
 
-A new Request of an Urgent type alerts every NHK Admin, and a Request that
+A new Request of an Urgent type alerts every NHK Admin who is not a Sales Person, and a Request that
 becomes Completed alerts the Sales Person who raised it (`nhk.api.notify`). They
 are here rather than in the Request endpoints so that a Request made or completed
 in the desk alerts the same way.

@@ -41,8 +41,16 @@ def _one(users, what):
 	return sorted(users)[0]
 
 
+def _sales_person_logins():
+	from test_sales_person import _sales_logins  # here: test_sales_person imports this module
+
+	return {u.lower() for u in _sales_logins()}
+
+
 def office_only():
-	return _one((_holders("NHK Admin") & _people()) - _technician_logins(), "NHK Admin and not a technician")
+	"""An NHK Admin who is neither a technician nor a Sales Person, so has the Office tab (V3 ticket 35)."""
+	return _one((_holders("NHK Admin") & _people()) - _technician_logins() - _sales_person_logins(),
+		"NHK Admin and not a technician or a sales person")
 
 
 def technician_only():
@@ -144,6 +152,105 @@ def test_the_office_gate_refuses_administrator(cleanup):
 	from nhk.api.ops import require_office
 
 	assert _refused("Administrator", require_office)
+
+
+# --------------------------------------------------------------------------
+# the Office tab is hidden from a Sales Person (PCC) who holds NHK Admin (V3 ticket 35)
+# --------------------------------------------------------------------------
+# Built logins, not real ones: on the live snapshot 11 of the 17 Sales Persons hold NHK Admin, and which real
+# login is which kind changes as the office edits roles.
+
+def _admin(cleanup):
+	"""A new desk login holding NHK Admin and nothing else."""
+	from test_operations_queue import _operations
+
+	return _operations(cleanup)
+
+
+def _pcc(cleanup, *roles):
+	"""A new Sales Person login, made as the office makes one, holding `roles` as well."""
+	from test_sales_person import _sales_login
+
+	user, _sales_person = _sales_login(cleanup)
+	_grant(user, *roles)
+	return user
+
+
+def _grant(user, *roles):
+	"""Give `user` `roles` as rows, as the office ticks them on the desk. Not through `User.add_roles`: the
+	login's role profile (NHK Sales) would put its roles back when the User is saved. Deleted with the User."""
+	for role in roles:
+		frappe.get_doc({"doctype": "Has Role", "parenttype": "User", "parentfield": "roles", "parent": user,
+			"role": role}).db_insert()
+	frappe.db.commit()
+	frappe.clear_cache(user=user)
+
+
+def _make_technician(cleanup, user):
+	"""Link `user` to a new Technician Details record, so `current_technician` finds it. `user_mail_id` links
+	to NHK User, which the built logins do not have; `current_technician` reads only the field."""
+	doc = frappe.get_doc({"doctype": "Technician Details", "user_mail_id": user,
+		"name1": "V3 t35 " + user.split("@")[0][-8:]})
+	doc.flags.ignore_links = True
+	doc.insert(ignore_permissions=True)
+	cleanup.add("Technician Details", doc.name)
+	frappe.db.commit()
+	return user
+
+
+def _tabs(user):
+	from nhk.api import ops
+
+	me = _as(user, ops.whoami)
+	return {k: me[k] for k in ("is_technician", "is_office", "is_sales_person")}
+
+
+def test_t35_whoami_an_nhk_admin_alone_gets_the_office_tab(cleanup):
+	assert _tabs(_admin(cleanup)) == {"is_technician": False, "is_office": True, "is_sales_person": False}
+
+
+def test_t35_whoami_an_nhk_admin_who_is_a_sales_person_gets_no_office_tab(cleanup):
+	assert _tabs(_pcc(cleanup, "NHK Admin")) == {"is_technician": False, "is_office": False, "is_sales_person": True}
+
+
+def test_t35_whoami_an_nhk_admin_who_is_a_technician_keeps_the_office_tab(cleanup):
+	user = _make_technician(cleanup, _admin(cleanup))
+	assert _tabs(user) == {"is_technician": True, "is_office": True, "is_sales_person": False}
+
+
+def test_t35_whoami_an_nhk_admin_who_is_a_sales_person_and_a_technician_gets_no_office_tab(cleanup):
+	user = _make_technician(cleanup, _pcc(cleanup, "NHK Admin"))
+	assert _tabs(user) == {"is_technician": True, "is_office": False, "is_sales_person": True}
+
+
+def test_t35_whoami_a_sales_person_alone_gets_no_office_tab(cleanup):
+	assert _tabs(_pcc(cleanup)) == {"is_technician": False, "is_office": False, "is_sales_person": True}
+
+
+def test_t35_whoami_administrator_is_unchanged(cleanup):
+	"""Administrator was never given the Office tab (`is_office` refuses it), and still is not."""
+	assert _tabs("Administrator") == {"is_technician": False, "is_office": False, "is_sales_person": False}
+
+
+def test_t35_a_disabled_sales_person_record_does_not_hide_the_office_tab(cleanup):
+	"""The same Sales Person test `is_sales_person` uses: a disabled record is no Sales Person."""
+	from test_sales_person import _sales_login
+
+	user, sales_person = _sales_login(cleanup)
+	_grant(user, "NHK Admin")
+	frappe.db.set_value("Sales Person", sales_person, "enabled", 0)
+	frappe.db.commit()
+	assert _tabs(user) == {"is_technician": False, "is_office": True, "is_sales_person": False}
+
+
+def test_t35_the_office_gate_on_the_endpoints_still_lets_an_nhk_admin_who_is_a_sales_person_through(cleanup):
+	"""Only what the app is told changes. The endpoints' gate stays the role: an NHK Admin's rights are the
+	same as before, on the desk and through the API."""
+	from nhk.api.ops import is_office, require_office
+
+	user = _pcc(cleanup, "NHK Admin")
+	_as(user, require_office)
+	assert is_office(user) is False
 
 
 

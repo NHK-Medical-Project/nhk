@@ -144,8 +144,8 @@ def test_whoami_for_logins_that_are_no_sales_person(cleanup):
 
 
 def test_whoami_for_sales_persons_who_are_also_office_staff_or_technicians(cleanup):
-	"""Every mix the app draws tabs for: the flags are independent (app ADR-0006).
-	Real logins: on the snapshot every Sales Person with a login is one of these."""
+	"""Every mix the app draws tabs for (app ADR-0006), except the Office tab, which a Sales Person never gets
+	(V3 ticket 35). Real logins: on the snapshot every Sales Person with a login is one of these."""
 	from nhk.api import ops
 	from test_ops import _holders, _technician_logins
 
@@ -156,7 +156,11 @@ def test_whoami_for_sales_persons_who_are_also_office_staff_or_technicians(clean
 		assert users, "no sales person on this site who is also %s" % what
 		me = _as(users[0], ops.whoami)
 		assert me["is_sales_person"] is True, (users[0], me)
-		assert me["is_office" if what == "office" else "is_technician"] is True, (users[0], me)
+		if what == "office":
+			# A Sales Person (PCC) holding NHK Admin gets no Office tab (V3 ticket 35).
+			assert me["is_office"] is False, (users[0], me)
+		else:
+			assert me["is_technician"] is True, (users[0], me)
 
 
 def test_the_role_alone_does_not_make_a_sales_person(cleanup):
