@@ -284,7 +284,8 @@ def test_no_job_says_delivery(cleanup):
 
 def test_the_date_kind_and_area_filters(cleanup):
 	so = _waiting_first_technician("Sales")
-	day = str(frappe.db.get_value("Sales Order", so, "transaction_date"))
+	start, ordered = frappe.db.get_value("Sales Order", so, ["start_date", "transaction_date"])
+	day = str(start or ordered)  # the date a new technician visit goes by (owner, 18 Dec)
 	customer = _customer_of(so)
 	_place_customer(cleanup, customer)
 	_clear_order_address(cleanup, so, "12 Test Lane, Koramangala, Bangalore 560034")
@@ -878,11 +879,15 @@ def test_an_assigned_visit_goes_by_its_scheduled_date(cleanup):
 	assert (job["date"], job["date_label"]) == ("2026-12-21", "Scheduled"), job
 
 
-def _due_back(cleanup, days=2):
-	"""A real Active rental with a Referrer and no open pickup, due back in `days` days."""
-	so = frappe.db.sql("""select so.name from `tabSales Order` so where so.order_type = 'Rental' and so.docstatus = 1
-		and ifnull(so.custom_referrer, '') != '' and not exists(select 1 from `tabTechnician Visit Entry` v
-			where v.sales_order_id = so.name and v.status = 'Assigned')
+def _due_back(cleanup, days=2, without_first_visit=False):
+	"""A real Active rental with a Referrer and no open pickup, due back in `days` days. Never a V3 TEST order
+	(the desk check's seed), and with `without_first_visit` one that has no Delivery visit at all."""
+	no_first = """and not exists(select 1 from `tabTechnician Visit Entry` d
+			where d.sales_order_id = so.name and d.type = 'Delivery')""" if without_first_visit else ""
+	so = frappe.db.sql(f"""select so.name from `tabSales Order` so where so.order_type = 'Rental' and so.docstatus = 1
+		and ifnull(so.custom_referrer, '') != '' and so.customer_name not like 'V3 TEST%%'
+		and not exists(select 1 from `tabTechnician Visit Entry` v
+			where v.sales_order_id = so.name and v.status = 'Assigned') {no_first}
 		order by so.modified desc limit 1""")[0][0]
 	_order_fields(cleanup, so)
 	cleanup.restore("Sales Order", so, "end_date")
@@ -931,4 +936,43 @@ def test_a_rental_due_back_needs_a_pickup_reason_from_the_list(cleanup):
 	so = _due_back(cleanup, days=2)
 	results = _assign(["pickup:" + so], pickup_date=str(add_days(today(), 2)) + " 09:00:00", slot="Morning")
 	assert not results[0]["ok"] and "reason" in results[0]["message"].lower(), results
+	assert frappe.db.get_value("Sales Order", so, "status") == "Active"
+
+
+def test_a_submitted_order_is_named_by_its_customer_a_draft_by_the_form_answer(cleanup):
+	so = _waiting_first_technician("Sales")
+	cleanup.restore("Sales Order", so, "custom_of_patient_name")
+	frappe.db.set_value("Sales Order", so, "custom_of_patient_name", "Someone Else Typed", update_modified=False)
+	job = _job("order:" + so)
+	assert job["patient_name"] == frappe.db.get_value("Sales Order", so, "customer_name").strip(), job
+	draft = _a_draft(cleanup)
+	frappe.db.set_value("Sales Order", draft, "custom_of_patient_name", "V3 TEST Form Answer", update_modified=False)
+	assert _job("draft:" + draft)["patient_name"] == "V3 TEST Form Answer"
+
+
+def test_a_sleep_study_rental_due_back_keeps_the_remark_the_office_typed(cleanup):
+	from test_pickup import _delivery
+
+	so = _due_back(cleanup, days=2)
+	_delivery(cleanup, so, category="Sleep Study Level 2")
+	since = frappe.utils.now_datetime()
+	try:
+		results = _assign(["pickup:" + so], pickup_date=str(add_days(today(), 2)) + " 09:00:00", slot="Morning",
+						  pickup_reason="Patient recovered", pickup_remark="V3 TEST collect from the neighbour")
+	finally:
+		_forget_what_assigning_made(cleanup, so, since)
+	assert results[0]["ok"], results
+	assert frappe.db.get_value("Sales Order", so, "pickup_remark") == "V3 TEST collect from the neighbour"
+
+
+def test_a_rental_due_back_with_no_first_visit_asks_for_the_pickup_category_in_planner_words(cleanup):
+	so = _due_back(cleanup, days=2, without_first_visit=True)
+	since = frappe.utils.now_datetime()
+	try:
+		results = _assign(["pickup:" + so], pickup_date=str(add_days(today(), 2)) + " 09:00:00", slot="Morning",
+						  pickup_reason="Patient recovered")
+	finally:
+		_forget_what_assigning_made(cleanup, so, since)
+	assert not results[0]["ok"] and "pickup category" in results[0]["message"].lower(), results
+	assert "deliver" not in results[0]["message"].lower(), results
 	assert frappe.db.get_value("Sales Order", so, "status") == "Active"

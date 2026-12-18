@@ -356,10 +356,12 @@ def _jobs(date_from=None, date_to=None, kinds=None, area=None, ids=None):
 			"id": row.id, "kind": kind, "state": row.state, "stage": _stage(row), "assign_by": row.assign_by,
 			"assignable": not row.started and row.state != DRAFT, "started": row.started,
 			"sales_order": row.sales_order, "visit": row.visit, "customer": row.customer,
-			"patient_name": cstr(row.get("custom_of_patient_name") or row.customer_name
+			# A draft names the patient as the order form was answered (the Draft Orders block does the same); a
+			# submitted order by its Customer, which the office has checked.
+			"patient_name": cstr((row.state == DRAFT and row.get("custom_of_patient_name")) or row.customer_name
 								 or customer.get("customer_name")).strip(),
-			"mobile": cstr(row.get("custom_of_mobile") or row.mobile or customer.get("mobile_number")
-						   or customer.get("mobile_no")).strip(),
+			"mobile": cstr((row.state == DRAFT and row.get("custom_of_mobile")) or row.mobile
+						   or customer.get("mobile_number") or customer.get("mobile_no")).strip(),
 			"address": address, "date": str(row.date) if row.date else None,
 			"date_label": _(DATE_LABELS.get(row.date_label, "Date")),
 			"category": _draft_category(row) if row.state == DRAFT else None,
@@ -864,12 +866,20 @@ def _delivery(job, technician, technician_category=None, **_kwargs):
 	return _("Technician {0} assigned to {1}.").format(technician.name1 or technician.name, job["sales_order"])
 
 
-def _pickup(job, technician, pickup_category=None, pickup_date=None, slot=None, **_kwargs):
-	"""The desk's Assign Pickup (`sales_order.js` `prompt_assign_pickup`)."""
+def _pickup(job, technician, pickup_category=None, pickup_date=None, slot=None, pickup_reason=None,
+			pickup_remark=None, **_kwargs):
+	"""The desk's Assign Pickup (`sales_order.js` `prompt_assign_pickup`). The reason and remark are passed only
+	for a rental due back, whose Ready for Pickup step took them: a sleep study's would otherwise be replaced by
+	the study's default remark."""
 	from nhk.api.pickup import assign_pickup_for_order
 
+	if not pickup_category and not frappe.db.exists("Technician Visit Entry",
+													{"sales_order_id": job["sales_order"], "type": "Delivery"}):
+		frappe.throw(_("{0} has no first technician visit to take the pickup's category from. Pick a Pickup "
+					   "Category: it sets what the technician is paid.").format(job["sales_order"]), NotAssignable)
 	result = assign_pickup_for_order(job["sales_order"], technician.name, pickup_date=pickup_date or None,
-									 slot=slot or None, technician_category=pickup_category or None)
+									 slot=slot or None, technician_category=pickup_category or None,
+									 pickup_reason=pickup_reason or None, pickup_remark=pickup_remark or None)
 	return _("Pickup {0} assigned to {1}.").format(result["name"], technician.name1 or technician.name)
 
 
@@ -884,9 +894,10 @@ def _due_back(job, technician, pickup_date=None, pickup_reason=None, pickup_rema
 					 NotAssignable)
 	if not pickup_date:
 		frappe.throw(_("Pick the pickup date."), NotAssignable)
-	ready_order_for_pickup(job["sales_order"], pickup_date, pickup_reason,
-						   pickup_remark or _("Due back {0}; pickup planned on the Technician Planner.").format(job["date"]))
-	return _pickup(job, technician, pickup_date=pickup_date, **kwargs)
+	remark = pickup_remark or _("Due back {0}; pickup planned on the Technician Planner.").format(
+		_short_date(job["date"]))
+	ready_order_for_pickup(job["sales_order"], pickup_date, pickup_reason, remark)
+	return _pickup(job, technician, pickup_date=pickup_date, pickup_reason=pickup_reason, pickup_remark=remark, **kwargs)
 
 
 def _reassign(job, technician, **_kwargs):
