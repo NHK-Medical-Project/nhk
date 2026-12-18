@@ -14,6 +14,19 @@ straight-line km only, never routes (the client, 12 Dec; owner, 18 Dec: OpenStre
   * a Rental `Ready for Pickup` with no open Pickup visit (the desk's Assign Pickup).
 * **rejected** -- an open visit its technician handed back. Waiting again.
 * **assigned** -- an open visit a technician has (Pending or Accepted), not done. Shown muted, with the name.
+* **draft** (owner, 18 Dec) -- a draft Sales Order, from the order form, the Sales Person app or the desk, as Draft
+  Orders lists it: kind *To plan*. It can go into a trip for planning and km, but it is never assigned: there is
+  no order or visit yet.
+
+Also waiting (owner, 18 Dec): an Active rental whose end date is in the chosen dates, with no pickup out -- "Due back
+<date>". On live the office types an order and its visit together, so few orders sit Ready for Pickup (3) while
+many rentals come due (70 within 3 days on 18 Dec). It is given out as the desk does it: the order's Ready for Pickup
+step, then Assign Pickup Technician.
+
+**Dates** (owner, 18 Dec), each with its name in the popup: a new technician visit goes by the order's Start Date,
+else its order date; a pickup by its Pickup Date, else its end date (Due back), else its order date; a draft by its
+sleep study date, else its requested date (`delivery_date`, which the order form fills), else its order date; an open
+visit by its scheduled date, else when it was given out.
 
 Open visits on finished orders (`office.FINISHED_ORDER_STATUSES`) are leftovers, not work, as on the office's
 other boards. A Rental still `Pending` is waiting for approval, not a technician, and is not on the map.
@@ -60,8 +73,8 @@ from nhk.api.office import FINISHED_ORDER_STATUSES
 # kinds and states
 # ---------------------------------------------------------------------------
 
-TECHNICIAN_VISIT, PICKUP, SERVICE = "Technician visit", "Pickup", "Service"
-KINDS = (TECHNICIAN_VISIT, PICKUP, SERVICE)
+TECHNICIAN_VISIT, PICKUP, SERVICE, TO_PLAN = "Technician visit", "Pickup", "Service", "To plan"
+KINDS = (TECHNICIAN_VISIT, PICKUP, SERVICE, TO_PLAN)
 
 #: The kind of an open visit, by its `type`. A Replacement is a service call at the patient's home.
 VISIT_KINDS = {
@@ -73,10 +86,11 @@ VISIT_KINDS = {
 	"Replacement": SERVICE,
 }
 
-WAITING, REJECTED, ASSIGNED = "waiting", "rejected", "assigned"
+WAITING, REJECTED, ASSIGNED, DRAFT = "waiting", "rejected", "assigned", "draft"
 
-#: How a job is given out, and the existing path that does it (`_ASSIGNERS`).
-FIRST_TECHNICIAN, DELIVERY, PICKUP_ORDER, REASSIGN = "first_technician", "delivery", "pickup", "reassign"
+#: How a job is given out, and the existing path that does it (`_ASSIGNERS`). A draft has none.
+FIRST_TECHNICIAN, DELIVERY, PICKUP_ORDER, DUE_BACK, REASSIGN = (
+	"first_technician", "delivery", "pickup", "due_back", "reassign")
 
 #: The window the page opens on: the last 30 days to 30 days ahead, by the job's date.
 DEFAULT_DAYS_BACK, DEFAULT_DAYS_AHEAD = 30, 30
@@ -95,17 +109,50 @@ def _require_office():
 _OPEN_VISIT_ON = "exists(select 1 from `tabTechnician Visit Entry` ov where ov.sales_order_id = so.name and ov.status = 'Assigned'{0})"
 
 _ORDER_COLUMNS = """so.name as sales_order, so.order_type, so.status as order_status, so.customer, so.customer_name,
-	so.customer_mobile_no as mobile, so.permanent_address_link, so.permanent_address, so.delivery_address"""
+	so.customer_mobile_no as mobile, so.permanent_address_link, so.permanent_address, so.delivery_address,
+	so.sales_person, so.custom_of_patient_name, so.custom_of_mobile, so.custom_of_delivery_address,
+	so.custom_of_permanent_address, so.custom_of_gps_location, so.custom_of_kind, so.custom_of_test,
+	so.custom_of_products"""
 
-#: The waiting order-level jobs: (id prefix, how it is assigned, where, the job's date).
+#: The date a job goes by, and which date it is (owner, 18 Dec), as SQL: (date, label key).
+_NEW_VISIT_DAY = ("coalesce(so.start_date, so.transaction_date)",
+				  "if(so.start_date is null, 'order_date', 'start_date')")
+_PICKUP_DAY = ("date(coalesce(so.pickup_date, so.end_date, so.transaction_date))",
+			   "case when so.pickup_date is not null then 'pickup_date' when so.end_date is not null then 'due_back'"
+			   " else 'order_date' end")
+_DRAFT_DAY = ("coalesce(so.custom_of_study_date, so.delivery_date, so.transaction_date)",
+			  "case when so.custom_of_study_date is not null then 'study_date'"
+			  " when so.delivery_date is not null then 'requested_date' else 'order_date' end")
+_VISIT_DAY = ("date(coalesce(v.scheduled_datetime, v.creation))",
+			  "if(v.scheduled_datetime is null, 'assigned_on', 'scheduled')")
+
+#: What each date label key reads in the popup.
+DATE_LABELS = {"start_date": "Start date", "order_date": "Order date", "pickup_date": "Pickup date",
+			   "due_back": "Due back", "study_date": "Study date", "requested_date": "Requested date",
+			   "scheduled": "Scheduled", "assigned_on": "Assigned on"}
+
+#: A draft is a sleep study when it asks for the study or books an item in the sleep study group, as the
+#: Draft Orders block decides (V3 ticket 31).
+SLEEP_TEST, SLEEP_GROUP = "Sleep Study Test", "PSG (Sleep Diagnostic Test)"
+_DRAFT_IS_SLEEP = """(so.custom_of_test = %(sleep_test)s or exists(select 1 from `tabSales Order Item` i
+	where i.parent = so.name and i.item_group like %(sleep_group)s))"""
+
+#: The order-level jobs: (id prefix, how it is assigned, docstatus, where, (date, label)).
 _ORDER_JOBS = (
-	("order", FIRST_TECHNICIAN, f"{ops.FIRST_TECHNICIAN_DUE} and not {_OPEN_VISIT_ON.format('')}",
-	 "so.transaction_date"),
-	("order", DELIVERY, f"so.order_type = 'Rental' and so.status = 'Approved' and not {_OPEN_VISIT_ON.format('')}",
-	 "so.transaction_date"),
-	("pickup", PICKUP_ORDER,
+	("order", FIRST_TECHNICIAN, 1, f"{ops.FIRST_TECHNICIAN_DUE} and not {_OPEN_VISIT_ON.format('')}",
+	 _NEW_VISIT_DAY),
+	("order", DELIVERY, 1, f"so.order_type = 'Rental' and so.status = 'Approved' and not {_OPEN_VISIT_ON.format('')}",
+	 _NEW_VISIT_DAY),
+	("pickup", PICKUP_ORDER, 1,
 	 f"so.order_type = 'Rental' and so.status = 'Ready for Pickup' and not {_OPEN_VISIT_ON.format(' and ov.type = %(pickup)s')}",
-	 "date(coalesce(so.pickup_date, so.end_date, so.transaction_date))"),
+	 _PICKUP_DAY),
+	# Live, 18 Dec: 3 orders Ready for Pickup, 70 Active rentals due back within 3 days. An Active rental due back
+	# in the window, with no pickup out, is an upcoming pickup.
+	("pickup", DUE_BACK, 1,
+	 f"so.order_type = 'Rental' and so.status = 'Active' and so.end_date is not null and not {_OPEN_VISIT_ON.format(' and ov.type = %(pickup)s')}",
+	 ("so.end_date", "'due_back'")),
+	# Drafts from the order form, the Sales Person app and the desk, as Draft Orders lists them: to plan only.
+	("draft", None, 0, "1 = 1", _DRAFT_DAY),
 )
 
 
@@ -125,30 +172,32 @@ def _list(value):
 def _rows(date_from, date_to, ids=None):
 	"""Every job row, from SQL, before kinds, places and filters. `ids` reads just those jobs, at any date."""
 	start, end = _window(date_from, date_to)
-	orders = sorted({i.split(":", 1)[1] for i in ids or () if i.split(":", 1)[0] in ("order", "pickup")})
+	orders = sorted({i.split(":", 1)[1] for i in ids or () if i.split(":", 1)[0] in ("order", "pickup", "draft")})
 	visits = sorted({i.split(":", 1)[1] for i in ids or () if i.startswith("visit:")})
 	values = {"start": start, "end": end, "pickup": "Pickup", "finished": FINISHED_ORDER_STATUSES,
-			  "orders": orders or [""], "visits": visits or [""]}
+			  "orders": orders or [""], "visits": visits or [""], "sleep_test": SLEEP_TEST,
+			  "sleep_group": SLEEP_GROUP + "%"}
 	rows = []
 
-	for prefix, assign_by, where, day in _ORDER_JOBS:
+	for prefix, assign_by, docstatus, where, (day, label) in _ORDER_JOBS:
 		scope = "so.name in %(orders)s" if ids is not None else f"{day} between %(start)s and %(end)s"
+		is_sleep = _DRAFT_IS_SLEEP if prefix == "draft" else "0"
 		for row in frappe.db.sql(
-			f"""select {_ORDER_COLUMNS}, {day} as date from `tabSales Order` so
-			where so.docstatus = 1 and {where} and {scope}""", values, as_dict=True,
+			f"""select {_ORDER_COLUMNS}, {day} as date, {label} as date_label, {is_sleep} as is_sleep
+			from `tabSales Order` so where so.docstatus = {docstatus} and {where} and {scope}""", values, as_dict=True,
 		):
 			row.update(id="%s:%s" % (prefix, row.sales_order), assign_by=assign_by, visit=None, area=None,
 					   visit_type=None, technician_id=None, technician_name=None, technician_response=None,
-					   started=False, state=WAITING)
+					   started=False, state=DRAFT if prefix == "draft" else WAITING)
 			if ids is None or row.id in ids:
 				rows.append(row)
 
-	day = "date(coalesce(v.scheduled_datetime, v.creation))"
+	day, label = _VISIT_DAY
 	scope = "v.name in %(visits)s" if ids is not None else f"{day} between %(start)s and %(end)s"
 	for row in frappe.db.sql(
 		f"""select v.name as visit, v.type as visit_type, v.technician_id, v.technician_name, v.area,
 			ifnull(nullif(v.technician_response, ''), 'Pending') as technician_response,
-			v.started_at is not null as started, {day} as date,
+			v.started_at is not null as started, {day} as date, {label} as date_label, so.sales_person,
 			so.name as sales_order, so.order_type, so.status as order_status,
 			coalesce(so.customer, v.patient_id) as customer, coalesce(so.customer_name, v.patient_name) as customer_name,
 			so.customer_mobile_no as mobile, so.permanent_address_link, so.permanent_address, so.delivery_address
@@ -164,9 +213,11 @@ def _rows(date_from, date_to, ids=None):
 
 
 def _kind(row):
+	if row.state == DRAFT:
+		return TO_PLAN
 	if row.visit_type:
 		return VISIT_KINDS.get(row.visit_type, TECHNICIAN_VISIT)
-	if row.assign_by == PICKUP_ORDER:
+	if row.assign_by in (PICKUP_ORDER, DUE_BACK):
 		return PICKUP
 	return SERVICE if row.order_type == "Service" else TECHNICIAN_VISIT
 
@@ -174,6 +225,10 @@ def _kind(row):
 def _stage(row):
 	"""What the job is waiting for, in Operations' words."""
 	name = cstr(row.technician_name).strip() or row.technician_id
+	if row.state == DRAFT:
+		return _("Draft order: to plan; it can be assigned once it is submitted")
+	if row.assign_by == DUE_BACK:
+		return _("Due back {0}").format(_short_date(row.date))
 	if row.state == WAITING:
 		return _("Waiting for a technician")
 	if row.state == REJECTED:
@@ -181,6 +236,22 @@ def _stage(row):
 	if row.started:
 		return _("{0} has arrived").format(name)
 	return _("With {0} ({1})").format(name, _(row.technician_response))
+
+
+def _short_date(day):
+	"""3 Dec"""
+	day = getdate(day)
+	return "%d %s" % (day.day, _(day.strftime("%b")))
+
+
+def _draft_category(row):
+	"""A draft's category, as the Draft Orders block shows it (V3 ticket 31): Sleep Study, else its kind of
+	request, else its Order Type with Rental read as Rent and Sales as Purchase, else Other."""
+	if cint(row.is_sleep):
+		return "Sleep Study"
+	if row.custom_of_kind:
+		return row.custom_of_kind
+	return {"Rental": "Rent", "Sales": "Purchase"}.get(row.order_type) or row.order_type or "Other"
 
 
 _CUSTOMER_FIELDS = ("name", "customer_name", "mobile_number", "mobile_no", "custom_gps_location",
@@ -268,23 +339,32 @@ def _jobs(date_from=None, date_to=None, kinds=None, area=None, ids=None):
 	for row in rows:
 		customer = customers.get(row.customer) or frappe._dict()
 		kind = _kind(row)
-		address = addresses.text_of(row, row.area)
+		address = addresses.text_of(row, row.area) or next((t for t in (
+			addresses._plain(addresses.MAPS_URL.sub("", cstr(row.get(f))))
+			for f in ("custom_of_delivery_address", "custom_of_permanent_address")) if t), "")
 		if kind not in kinds or (needle and needle not in (address + " " + cstr(row.area)).lower()):
 			continue
 		info = {"address": address, "pincode": customer.get("pincode") or customer.get("deli_pincode"),
 				"city": customer.get("city") or customer.get("deli_city"),
-				"links": _maps_links(row.permanent_address, customer.get("custom_gps_location"))}
+				"links": _maps_links(row.permanent_address, row.get("custom_of_gps_location"), row.get("custom_of_delivery_address"),
+									 customer.get("custom_gps_location"))}
 		gps = gps_by_order.get(row.sales_order) or gps_by_customer.get(row.customer)
 		saved = _saved_place(customer)
 		plus = plus_code_in(address, reference=office)
 		known = (gps and (*gps, "gps")) or (saved and (*saved, "exact")) or (plus and (*plus, "pluscode")) or None
 		found.append({
 			"id": row.id, "kind": kind, "state": row.state, "stage": _stage(row), "assign_by": row.assign_by,
-			"assignable": not row.started, "started": row.started,
+			"assignable": not row.started and row.state != DRAFT, "started": row.started,
 			"sales_order": row.sales_order, "visit": row.visit, "customer": row.customer,
-			"patient_name": cstr(row.customer_name or customer.get("customer_name")).strip(),
-			"mobile": cstr(row.mobile or customer.get("mobile_number") or customer.get("mobile_no")).strip(),
+			"patient_name": cstr(row.get("custom_of_patient_name") or row.customer_name
+								 or customer.get("customer_name")).strip(),
+			"mobile": cstr(row.get("custom_of_mobile") or row.mobile or customer.get("mobile_number")
+						   or customer.get("mobile_no")).strip(),
 			"address": address, "date": str(row.date) if row.date else None,
+			"date_label": _(DATE_LABELS.get(row.date_label, "Date")),
+			"category": _draft_category(row) if row.state == DRAFT else None,
+			"requested": cstr(row.get("custom_of_products")).strip() or None if row.state == DRAFT else None,
+			"pcc": row.get("sales_person"),
 			"technician_id": row.technician_id, "technician_name": cstr(row.technician_name).strip() or None,
 			"technician_response": row.technician_response if row.visit else None,
 			"known": known, "candidates": candidates(info),
@@ -293,6 +373,12 @@ def _jobs(date_from=None, date_to=None, kinds=None, area=None, ids=None):
 	_place(found)
 	found.sort(key=lambda j: (j["date"] or "", j["id"]))
 	return found
+
+
+def _pickup_reasons():
+	from nhk.api.pickup import pickup_reasons
+
+	return pickup_reasons()
 
 
 @frappe.whitelist()
@@ -319,6 +405,7 @@ def jobs(date_from=None, date_to=None, kinds=None, area=None):
 		"technicians": _technicians(),
 		"office": {"lat": office[0], "lng": office[1]} if office else None,
 		"locate": _status(),
+		"pickup_reasons": _pickup_reasons(),
 	}
 
 
@@ -786,6 +873,22 @@ def _pickup(job, technician, pickup_category=None, pickup_date=None, slot=None, 
 	return _("Pickup {0} assigned to {1}.").format(result["name"], technician.name1 or technician.name)
 
 
+def _due_back(job, technician, pickup_date=None, pickup_reason=None, pickup_remark=None, **kwargs):
+	"""An Active rental due back: the desk's two steps, in one transaction. First the order's Ready for Pickup
+	(`pickup.ready_order_for_pickup`, the desk's own dialog: date, reason, remark), then Assign Pickup Technician
+	(`pickup.assign_pickup_for_order`), which the desk offers once the order is Ready for Pickup."""
+	from nhk.api.pickup import ready_order_for_pickup
+
+	if not pickup_reason:
+		frappe.throw(_("Pick the pickup reason: the order's Ready for Pickup step asks for it, as on the desk."),
+					 NotAssignable)
+	if not pickup_date:
+		frappe.throw(_("Pick the pickup date."), NotAssignable)
+	ready_order_for_pickup(job["sales_order"], pickup_date, pickup_reason,
+						   pickup_remark or _("Due back {0}; pickup planned on the Technician Planner.").format(job["date"]))
+	return _pickup(job, technician, pickup_date=pickup_date, **kwargs)
+
+
 def _reassign(job, technician, **_kwargs):
 	"""The desk's Reassign on a visit (`nhk_desk.js`), without `force`."""
 	from nhk.api.assignment import reassign_visit
@@ -797,11 +900,13 @@ def _reassign(job, technician, **_kwargs):
 	return _("Visit {0} moved to {1}.").format(job["visit"], technician.name1 or technician.name)
 
 
-_ASSIGNERS = {FIRST_TECHNICIAN: _first_technician, DELIVERY: _delivery, PICKUP_ORDER: _pickup, REASSIGN: _reassign}
+_ASSIGNERS = {FIRST_TECHNICIAN: _first_technician, DELIVERY: _delivery, PICKUP_ORDER: _pickup, DUE_BACK: _due_back,
+			  REASSIGN: _reassign}
 
 
 @frappe.whitelist()
-def assign(job_ids, technician_id, technician_category=None, pickup_category=None, pickup_date=None, slot=None):
+def assign(job_ids, technician_id, technician_category=None, pickup_category=None, pickup_date=None, slot=None,
+		   pickup_reason=None, pickup_remark=None):
 	"""Give every job in `job_ids` (a JSON list of `jobs` ids) to one technician, in order.
 
 	Each job goes through its own existing path (`_ASSIGNERS`) and is committed on its own, so one that is
@@ -814,7 +919,7 @@ def assign(job_ids, technician_id, technician_category=None, pickup_category=Non
 	technician = ops._technician(technician_id)
 	technician.mobile_number = frappe.db.get_value("Technician Details", technician.name, "mobile_number")
 	options = {"technician_category": technician_category, "pickup_category": pickup_category,
-			   "pickup_date": pickup_date, "slot": slot}
+			   "pickup_date": pickup_date, "slot": slot, "pickup_reason": pickup_reason, "pickup_remark": pickup_remark}
 
 	# Each job is its own transaction: a refused one is rolled back alone, and the fork's paths start one with
 	# `frappe.db.begin()`, which refuses to run over writes not yet committed.
@@ -826,6 +931,9 @@ def assign(job_ids, technician_id, technician_category=None, pickup_category=Non
 			if not job:
 				frappe.throw(_("{0} is no longer waiting for a technician.").format(job_id.split(":", 1)[-1]),
 							 NotAssignable)
+			if job["state"] == DRAFT:
+				frappe.throw(_("{0} is a draft order: there is no order or visit to give out yet. Submit it in the desk "
+							   "first.").format(job["sales_order"]), NotAssignable)
 			if not job["assignable"]:
 				frappe.throw(_("{0} has already arrived at {1}. Move it from the desk.").format(
 					job["technician_name"] or job["technician_id"], job["visit"]), NotAssignable)

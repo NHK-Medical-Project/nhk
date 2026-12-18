@@ -20,7 +20,8 @@ frappe.provide("nhk");
 
 nhk.TechnicianPlanner = class TechnicianPlanner {
 	// The three kinds, as the server names them, and their pin colours.
-	static COLOURS = { "Technician visit": "#2563eb", Pickup: "#ea580c", Service: "#16a34a" };
+	// "To plan" is a draft order (owner, 18 Dec): on the map for planning, never assigned from it.
+	static COLOURS = { "Technician visit": "#2563eb", Pickup: "#ea580c", Service: "#16a34a", "To plan": "#0d9488" };
 	static TILES = "https://tile.openstreetmap.org/{z}/{x}/{y}.png";
 	static ATTRIBUTION =
 		'&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank">OpenStreetMap</a> contributors';
@@ -78,6 +79,7 @@ nhk.TechnicianPlanner = class TechnicianPlanner {
 				{ value: "Technician visit", label: __("Technician visit") },
 				{ value: "Pickup", label: __("Pickup") },
 				{ value: "Service", label: __("Service") },
+				{ value: "To plan", label: __("To plan (draft orders)") },
 			],
 			change: reload,
 		});
@@ -183,6 +185,7 @@ nhk.TechnicianPlanner = class TechnicianPlanner {
 				this.by_id = Object.fromEntries(this.jobs.map((j) => [j.id, j]));
 				this.technicians = data.technicians;
 				this.office = data.office;
+				this.pickup_reasons = data.pickup_reasons || [];
 				this.selected = this.selected.filter((id) => this.by_id[id] && this.by_id[id].lat != null);
 				this.draw();
 				this.show_locate(data.locate);
@@ -271,12 +274,16 @@ nhk.TechnicianPlanner = class TechnicianPlanner {
 	popup(job) {
 		const esc = frappe.utils.escape_html;
 		const rows = [
-			[__("Kind"), __(job.kind)],
+			[__("Kind"), esc(__(job.kind)) + (job.category ? " · " + esc(job.category) : "")],
 			[__("Status"), esc(job.stage)],
-			[__("Order"), job.sales_order ? `<a href="/app/sales-order/${encodeURIComponent(job.sales_order)}">${esc(job.sales_order)}</a>` : ""],
+			[job.state === "draft" ? __("Draft order") : __("Order"),
+				job.sales_order ? `<a href="/app/sales-order/${encodeURIComponent(job.sales_order)}">${esc(job.sales_order)}</a>` : ""],
+			[__("Requested"), esc(job.requested || "")],
+			[__("PCC"), esc(job.pcc || "")],
 			[__("Visit"), job.visit ? `<a href="/app/technician-visit-entry/${encodeURIComponent(job.visit)}">${esc(job.visit)}</a>` : ""],
 			[__("Mobile"), esc(job.mobile || "")],
-			[__("Date"), job.date ? frappe.datetime.str_to_user(job.date) : ""],
+			// The date the job goes by, and which one it is ("Start date 3 Dec").
+			[esc(job.date_label || __("Date")), job.date ? esc(this.short_date(job.date)) : ""],
 			[__("Technician"), esc(job.technician_name || "")],
 			[__("Location"), job.approximate
 				? `<span class="nhk-tp-approx">${__("approximate")}: ${this.precision_label(job.precision)}</span>`
@@ -285,6 +292,11 @@ nhk.TechnicianPlanner = class TechnicianPlanner {
 		].filter(([, value]) => value);
 		return `<div class="nhk-tp-popup"><b>${esc(job.patient_name || job.customer || "")}</b>
 			${rows.map(([k, v]) => `<div><span class="text-muted">${k}:</span> ${v}</div>`).join("")}</div>`;
+	}
+
+	short_date(date) {
+		const d = frappe.datetime.str_to_obj(date);
+		return d ? `${d.getDate()} ${d.toLocaleString("en", { month: "short" })}${d.getFullYear() !== new Date().getFullYear() ? " " + d.getFullYear() : ""}` : date;
 	}
 
 	precision_label(precision) {
@@ -371,12 +383,13 @@ nhk.TechnicianPlanner = class TechnicianPlanner {
 
 	render_summary() {
 		const count = (f) => this.jobs.filter(f).length;
-		const waiting = count((j) => j.state !== "assigned");
+		const drafts = count((j) => j.state === "draft");
+		const waiting = count((j) => j.state === "waiting" || j.state === "rejected");
 		const placed = count((j) => j.lat != null);
 		const approx = count((j) => j.approximate);
 		this.$body.find(".nhk-tp-summary").html(`
 			<h6>${__("{0} jobs", [this.jobs.length])}</h6>
-			<div class="nhk-tp-muted">${__("{0} waiting for a technician, {1} already with one", [waiting, this.jobs.length - waiting])}</div>
+			<div class="nhk-tp-muted">${__("{0} waiting for a technician, {1} already with one, {2} draft orders to plan", [waiting, this.jobs.length - waiting - drafts, drafts])}</div>
 			<div class="nhk-tp-muted">${__("{0} on the map ({1} approximate), {2} with no location", [placed, approx, this.jobs.length - placed])}</div>
 			<div class="nhk-tp-muted nhk-tp-locate"></div>`);
 		this.show_locate(this.locate_state);
@@ -489,7 +502,12 @@ nhk.TechnicianPlanner = class TechnicianPlanner {
 		const movable = stops.filter((j) => j.assignable);
 		const blocked = stops.filter((j) => !j.assignable);
 		const needs_category = movable.some((j) => ["first_technician", "delivery"].includes(j.assign_by));
-		const pickups = movable.some((j) => j.assign_by === "pickup");
+		const pickups = movable.some((j) => ["pickup", "due_back"].includes(j.assign_by));
+		const due_back = movable.some((j) => j.assign_by === "due_back");
+		if (!movable.length) {
+			frappe.msgprint(blocked.map((j) => `${esc(j.patient_name || j.sales_order)}: ${esc(this.skip_reason(j))}`).join("<br>"));
+			return;
+		}
 		const moving = movable.filter((j) => j.state === "assigned");
 		const nearest = this.nearest_for && this.nearest_for.job === stops[0].id
 			// The nearest technician on duty, else the nearest with a known position.
@@ -497,7 +515,7 @@ nhk.TechnicianPlanner = class TechnicianPlanner {
 			: null;
 
 		const list = stops.map((j, i) => `<div>${i + 1}. ${esc(j.patient_name || j.sales_order)} · ${esc(__(j.kind))}
-			· <span class="text-muted">${esc(j.stage)}</span>${j.assignable ? "" : ` · <b>${__("skipped: technician has arrived")}</b>`}</div>`).join("");
+			· <span class="text-muted">${esc(j.stage)}</span>${j.assignable ? "" : ` · <b>${esc(this.skip_reason(j))}</b>`}</div>`).join("");
 
 		const dialog = (this.dialog = new frappe.ui.Dialog({
 			title: __("Assign {0} jobs to one technician", [movable.length]),
@@ -517,6 +535,12 @@ nhk.TechnicianPlanner = class TechnicianPlanner {
 					default: frappe.datetime.add_days(frappe.datetime.get_today(), 1) + " 09:00:00" },
 				{ fieldtype: "Select", fieldname: "slot", label: __("Slot"), options: ["Morning", "Afternoon", "Evening"].join("\n"),
 					default: "Morning", reqd: pickups ? 1 : 0 },
+				// A rental due back is readied for pickup first, as the desk's Ready for Pickup step asks.
+				{ fieldtype: "Select", fieldname: "pickup_reason", label: __("Pickup Reason"), hidden: due_back ? 0 : 1,
+					options: this.pickup_reasons.join("\n"), default: "Other Reason", reqd: due_back ? 1 : 0,
+					description: __("For rentals due back: the order is made Ready for Pickup first, as on the desk.") },
+				{ fieldtype: "Small Text", fieldname: "pickup_remark", label: __("Pickup Remark"), hidden: due_back ? 0 : 1,
+					default: __("Rental due back") },
 			],
 			primary_action_label: __("Assign"),
 			primary_action: (values) => {
@@ -532,13 +556,19 @@ nhk.TechnicianPlanner = class TechnicianPlanner {
 		dialog.show();
 	}
 
+	skip_reason(job) {
+		return job.state === "draft"
+			? __("Skipped: a draft order, for planning only. Submit it in the desk first.")
+			: __("Skipped: the technician has arrived. Move it from the desk.");
+	}
+
 	show_results(results, blocked) {
 		const esc = frappe.utils.escape_html;
 		const done = results.filter((r) => r.ok).map((r) => r.id);
 		const rows = results.map((r) => {
 			const job = this.by_id[r.id] || {};
 			return `<tr><td>${r.ok ? "✅" : "❌"}</td><td>${esc(job.patient_name || r.id)}</td><td>${esc(r.message)}</td></tr>`;
-		}).concat(blocked.map((j) => `<tr><td>—</td><td>${esc(j.patient_name)}</td><td>${__("Skipped: the technician has arrived. Move it from the desk.")}</td></tr>`));
+		}).concat(blocked.map((j) => `<tr><td>—</td><td>${esc(j.patient_name)}</td><td>${esc(this.skip_reason(j))}</td></tr>`));
 		frappe.msgprint({
 			title: __("{0} of {1} assigned", [done.length, results.length + blocked.length]),
 			message: `<table class="nhk-tp-results">${rows.join("")}</table>`,

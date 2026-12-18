@@ -218,7 +218,8 @@ def test_a_sales_order_waiting_for_its_first_technician_is_a_waiting_technician_
 	assert (job["kind"], job["state"], job["assign_by"], job["assignable"]) == (
 		"Technician visit", "waiting", "first_technician", True), job
 	assert job["sales_order"] == so and job["customer"] == _customer_of(so)
-	assert job["date"] == str(frappe.db.get_value("Sales Order", so, "transaction_date"))
+	start, ordered = frappe.db.get_value("Sales Order", so, ["start_date", "transaction_date"])
+	assert job["date"] == str(start or ordered), job
 	assert not job["technician_id"]
 
 
@@ -795,3 +796,139 @@ def test_coordinates_are_read_from_every_shape_of_maps_url(cleanup):
 	found = planner.coordinates_in_url("https://www.google.com/maps/place/%s" % code.replace("+", "%2B"))
 	assert found and abs(found[0] - 12.9352) < 0.0002, found
 	assert planner.coordinates_in_url("https://www.google.com/maps/place/Some+Shop") is None
+
+
+# --------------------------------------------------------------------------
+# owner, 18 Dec: drafts to plan, rentals due back, the date each job goes by
+# --------------------------------------------------------------------------
+
+def _a_draft(cleanup):
+	"""A real draft Sales Order, its date fields snapshot and put back."""
+	name = frappe.get_all("Sales Order", filters={"docstatus": 0}, order_by="creation desc", pluck="name", limit=1)
+	if not name:
+		raise AssertionError("no draft Sales Order on this site")
+	for field in ("custom_of_study_date", "delivery_date", "transaction_date", "custom_of_kind", "custom_of_test",
+				  "custom_of_products", "sales_person", "custom_of_patient_name"):
+		cleanup.restore("Sales Order", name[0], field)
+	return name[0]
+
+
+def test_a_draft_order_is_a_to_plan_pin_that_cannot_be_assigned(cleanup):
+	so = _a_draft(cleanup)
+	frappe.db.set_value("Sales Order", so, {"custom_of_kind": "Rent", "custom_of_test": None,
+		"custom_of_products": "Oxygen Concentrator (7 days)", "custom_of_patient_name": "V3 TEST Draft Patient"},
+		update_modified=False)
+	job = _job("draft:" + so)
+	assert job, "the draft is not on the map"
+	assert (job["kind"], job["state"], job["assignable"], job["assign_by"]) == ("To plan", "draft", False, None), job
+	assert (job["category"], job["requested"], job["patient_name"]) == (
+		"Rent", "Oxygen Concentrator (7 days)", "V3 TEST Draft Patient"), job
+	assert job["pcc"] == frappe.db.get_value("Sales Order", so, "sales_person"), job
+	assert job["sales_order"] == so and not job["technician_id"]
+	assert _job("draft:" + so, kinds=json.dumps(["To plan"]))
+	assert not _job("draft:" + so, kinds=json.dumps(["Technician visit", "Pickup", "Service"]))
+
+
+def test_a_sleep_study_draft_is_in_the_sleep_study_category(cleanup):
+	so = _a_draft(cleanup)
+	frappe.db.set_value("Sales Order", so, {"custom_of_kind": "Diagnostic Study", "custom_of_test": "Sleep Study Test"},
+						update_modified=False)
+	assert _job("draft:" + so)["category"] == "Sleep Study"
+
+
+def test_a_draft_goes_by_its_study_date_then_its_requested_date_then_its_order_date(cleanup):
+	so = _a_draft(cleanup)
+	frappe.db.set_value("Sales Order", so, {"custom_of_study_date": "2026-12-24", "delivery_date": "2026-12-22",
+											"transaction_date": "2026-12-20"}, update_modified=False)
+	job = _job("draft:" + so)
+	assert (job["date"], job["date_label"]) == ("2026-12-24", "Study date"), job
+	frappe.db.set_value("Sales Order", so, "custom_of_study_date", None, update_modified=False)
+	job = _job("draft:" + so)
+	assert (job["date"], job["date_label"]) == ("2026-12-22", "Requested date"), job
+	frappe.db.set_value("Sales Order", so, "delivery_date", None, update_modified=False)
+	job = _job("draft:" + so)
+	assert (job["date"], job["date_label"]) == ("2026-12-20", "Order date"), job
+
+
+def test_a_draft_is_never_assigned_and_the_reason_is_given(cleanup):
+	so = _a_draft(cleanup)
+	results = _assign(["draft:" + so], technician_category="Order")
+	assert not results[0]["ok"] and "draft" in results[0]["message"].lower(), results
+	assert frappe.db.get_value("Sales Order", so, "docstatus") == 0
+	assert not frappe.db.exists("Technician Visit Entry", {"sales_order_id": so})
+
+
+def test_a_new_technician_visit_goes_by_the_orders_start_date(cleanup):
+	so = _waiting_first_technician("Sales")
+	for field in ("start_date", "transaction_date"):
+		cleanup.restore("Sales Order", so, field)
+	frappe.db.set_value("Sales Order", so, {"start_date": "2026-12-03", "transaction_date": "2026-12-01"},
+						update_modified=False)
+	job = _job("order:" + so)
+	assert (job["date"], job["date_label"]) == ("2026-12-03", "Start date"), job
+	frappe.db.set_value("Sales Order", so, "start_date", None, update_modified=False)
+	job = _job("order:" + so)
+	assert (job["date"], job["date_label"]) == ("2026-12-01", "Order date"), job
+
+
+def test_an_assigned_visit_goes_by_its_scheduled_date(cleanup):
+	visit = _visit(cleanup, response="Accepted")
+	frappe.db.set_value("Technician Visit Entry", visit, "scheduled_datetime", "2026-12-21 13:00:00")
+	job = _job("visit:" + visit)
+	assert (job["date"], job["date_label"]) == ("2026-12-21", "Scheduled"), job
+
+
+def _due_back(cleanup, days=2):
+	"""A real Active rental with a Referrer and no open pickup, due back in `days` days."""
+	so = frappe.db.sql("""select so.name from `tabSales Order` so where so.order_type = 'Rental' and so.docstatus = 1
+		and ifnull(so.custom_referrer, '') != '' and not exists(select 1 from `tabTechnician Visit Entry` v
+			where v.sales_order_id = so.name and v.status = 'Assigned')
+		order by so.modified desc limit 1""")[0][0]
+	_order_fields(cleanup, so)
+	cleanup.restore("Sales Order", so, "end_date")
+	frappe.db.set_value("Sales Order", so, {"status": "Active", "end_date": add_days(today(), days), "pickup_date": None},
+						update_modified=False)
+	for item in frappe.get_all("Sales Order Item", filters={"parent": so}, pluck="name"):
+		frappe.db.set_value("Sales Order Item", item, "child_status", "Active", update_modified=False)
+	return so
+
+
+def test_an_active_rental_due_back_in_the_window_is_a_waiting_pickup(cleanup):
+	so = _due_back(cleanup, days=2)
+	due = str(add_days(today(), 2))
+	job = _job("pickup:" + so, date_from=today(), date_to=str(add_days(today(), 7)))
+	assert job, "the rental due back is not on the map"
+	assert (job["kind"], job["state"], job["assign_by"], job["assignable"]) == ("Pickup", "waiting", "due_back", True), job
+	assert (job["date"], job["date_label"]) == (due, "Due back"), job
+	assert job["stage"].startswith("Due back"), job
+	assert not _job("pickup:" + so, date_from=str(add_days(today(), 5)), date_to=str(add_days(today(), 9)))
+
+
+def test_a_rental_due_back_with_its_pickup_out_is_not_waiting(cleanup):
+	so = _due_back(cleanup, days=1)
+	_visit(cleanup, response="Pending", type_="Pickup", sales_order=so)
+	assert not _job("pickup:" + so)
+
+
+def test_assigning_a_rental_due_back_readies_it_for_pickup_then_assigns_it_as_the_desk_does(cleanup):
+	from test_pickup import _delivery
+
+	so = _due_back(cleanup, days=2)
+	_delivery(cleanup, so, category="Order")
+	since = frappe.utils.now_datetime()
+	try:
+		results = _assign(["pickup:" + so], pickup_date=str(add_days(today(), 2)) + " 09:00:00", slot="Morning",
+						  pickup_reason="Patient recovered", pickup_remark="V3 TEST due back")
+	finally:
+		visits = _forget_what_assigning_made(cleanup, so, since)
+	assert results[0]["ok"], results
+	assert frappe.db.get_value("Sales Order", so, ["status", "pickup_reason"]) == ("Ready for Pickup", "Patient recovered")
+	visit = frappe.get_doc("Technician Visit Entry", visits[0])
+	assert (visit.type, visit.technician_id, visit.technician_category) == ("Pickup", ASSIGNEE, "Order"), visit.as_dict()
+
+
+def test_a_rental_due_back_needs_a_pickup_reason_from_the_list(cleanup):
+	so = _due_back(cleanup, days=2)
+	results = _assign(["pickup:" + so], pickup_date=str(add_days(today(), 2)) + " 09:00:00", slot="Morning")
+	assert not results[0]["ok"] and "reason" in results[0]["message"].lower(), results
+	assert frappe.db.get_value("Sales Order", so, "status") == "Active"
