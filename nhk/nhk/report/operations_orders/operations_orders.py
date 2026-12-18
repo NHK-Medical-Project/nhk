@@ -1,8 +1,9 @@
 """Operations Orders: the Sales Orders behind one counter of the Operations workspace (V3 ticket 21).
 
 The rows are `nhk.api.operations_desk.orders` for the stage asked, so they are exactly what the counter
-counted. The columns put Referral ID, Doctor Name and Hospital Name next to the order, which the Sales Order
-list (its columns are the site's List View Settings, shared by everyone) does not.
+counted; From Date and To Date are the counter's order dates (V3 ticket 36). The columns put Referral ID,
+Doctor Name and Hospital Name next to the order, which the Sales Order list (its columns are the site's List
+View Settings, shared by everyone) does not.
 """
 
 from frappe import _
@@ -17,6 +18,8 @@ def execute(filters=None):
 		referrer=filters.get("referrer"),
 		doctor_name=filters.get("doctor_name"),
 		hospital=filters.get("hospital"),
+		from_date=filters.get("from_date"),
+		to_date=filters.get("to_date"),
 	)
 	return columns(), rows
 
