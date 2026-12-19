@@ -12,6 +12,7 @@ deleted afterwards, and every token it changes is put back.
 
 import email
 import email.policy
+import os
 import sys
 import uuid
 
@@ -290,6 +291,110 @@ def test_the_mobile_number_is_required_on_both_forms(cleanup):
 		raise AssertionError("accepted a form without a mobile number: %s" % answers["kind"])
 
 
+# --------------------------------------------------------------------------
+# phone numbers: digits only, any length (V3 ticket 44)
+# --------------------------------------------------------------------------
+
+def test_a_phone_number_is_digits_with_an_optional_plus_of_any_length(cleanup):
+	from nhk.api.order_form import _mobile as clean
+
+	taken = {
+		"+447911123456": "+447911123456", "+44 7911-123 456": "+447911123456", "12345678": "12345678",
+		"12345": "12345", "+1 202 555 0143": "+12025550143", "+123456789012345": "+123456789012345",
+		"0091 98450 12345": "00919845012345", " 080-2345 6789 ": "08023456789",
+	}
+	for typed, saved in taken.items():
+		assert clean(typed, "Mobile number") == saved, (typed, clean(typed, "Mobile number"))
+	for typed in ("98abc", "+", "9845+012345", "++447911123456", "(080) 1234", "98.45", "98450/12345", "+ - "):
+		try:
+			clean(typed, "WhatsApp number")
+		except frappe.ValidationError as exc:
+			assert "WhatsApp number" in str(exc), exc
+			continue
+		raise AssertionError("took %r" % typed)
+
+
+def test_an_indian_number_is_saved_as_ten_digits_as_before(cleanup):
+	from nhk.api.order_form import _mobile as clean
+
+	for typed in ("9845012345", "98450 12345", "98450-12345", "+91 98450 12345", "+919845012345",
+			"91 98450 12345", "919845012345"):
+		assert clean(typed, "Mobile number") == "9845012345", (typed, clean(typed, "Mobile number"))
+	assert clean("", "WhatsApp number") == "" and clean("  ", "WhatsApp number") == ""
+
+
+def test_the_form_takes_international_and_short_numbers(cleanup):
+	user = _sales_users(1)[0]
+	# Unique to this run: the repeat check counts the last REPEAT_HOURS.
+	mobile = "+44" + str(uuid.uuid4().int)[:12]
+	typed = mobile[:3] + " " + mobile[3:7] + "-" + mobile[7:]
+	name = _submit(cleanup, user, mobile=typed, whatsapp="12345678", alternate_mobile="+1 202-555-0143")
+	so = frappe.get_doc("Sales Order", name)
+	assert (so.custom_of_mobile, so.custom_of_whatsapp, so.custom_of_alternate_mobile) == (
+		mobile, "12345678", "+12025550143"), (so.custom_of_mobile, so.custom_of_whatsapp, so.custom_of_alternate_mobile)
+	# 16 characters: more than the Customer's old 13-character Mobile Number held.
+	assert frappe.db.get_value("Customer", so.customer, "mobile_number") == mobile
+	assert so.customer_mobile_no == mobile, so.customer_mobile_no
+	# The same patient on the same number again is found, not made twice.
+	_a_day_ago(name)
+	again = _submit(cleanup, user, mobile=mobile, patient_name=so.customer_name)
+	assert _customer_and_flag(again) == (so.customer, 0), _customer_and_flag(again)
+
+
+def test_a_short_number_with_91_in_front_finds_its_patient_again(cleanup):
+	"""`+91` plus anything but ten digits is kept as typed, and the patient match still finds it."""
+	user = _sales_users(1)[0]
+	mobile = "+91" + str(uuid.uuid4().int)[:7]
+	first = _submit(cleanup, user, mobile=mobile, patient_name="Short Number")
+	_a_day_ago(first)
+	again = _submit(cleanup, user, mobile=mobile[:3] + " " + mobile[3:], patient_name="Short Number")
+	assert _customer_and_flag(again) == _customer_and_flag(first), (_customer_and_flag(first), _customer_and_flag(again))
+
+
+def test_a_desk_typed_mobile_with_spaces_dashes_or_91_finds_its_patient(cleanup):
+	user = _sales_users(1)[0]
+	first = _submit(cleanup, user, patient_name="Desk Typed")
+	customer = _customer_and_flag(first)[0]
+	mobile = frappe.db.get_value("Customer", customer, "mobile_number")
+	_a_day_ago(first)
+	for typed in ("+91 " + mobile[:5] + " " + mobile[5:], mobile[:5] + "-" + mobile[5:]):
+		frappe.db.set_value("Customer", customer, "mobile_number", typed)
+		again = _submit(cleanup, user, mobile=mobile, patient_name="Desk Typed")
+		assert _customer_and_flag(again) == (customer, 0), (typed, _customer_and_flag(again))
+		_a_day_ago(again)
+
+
+def test_the_form_refuses_a_phone_number_with_letters(cleanup):
+	from nhk.api import order_form
+
+	token = _token(_sales_users(1)[0])[1]
+	for field in ("mobile", "whatsapp", "alternate_mobile"):
+		try:
+			_as("Guest", order_form.submit, token, _answers(**{field: "98abc"}))
+		except frappe.ValidationError as exc:
+			assert "digits" in str(exc), exc
+			continue
+		raise AssertionError("accepted 98abc as %s" % field)
+
+
+def test_the_page_puts_no_length_on_a_phone_number(cleanup):
+	with open(os.path.join(os.path.dirname(_order_form.__file__), "..", "www", "order-form.html"),
+			encoding="utf-8") as f:
+		page = f.read()
+	for field in ("mobile", "whatsapp", "alternate_mobile"):
+		tag = page.split('id="%s"' % field, 1)[1].split(">", 1)[0]
+		assert "maxlength" not in tag and "pattern" not in tag, (field, tag)
+
+
+def test_the_desk_customer_mobile_number_is_a_normal_data_field(cleanup):
+	"""The ERPNext fork caps Customer Mobile Number at 13 characters; the nhk Property Setter lifts it (ticket 44)."""
+	field = frappe.get_meta("Customer").get_field("mobile_number")
+	assert (field.fieldtype, field.length) == ("Data", 140), (field.fieldtype, field.length)
+	column = frappe.db.sql("""select character_maximum_length from information_schema.columns
+		where table_schema = database() and table_name = 'tabCustomer' and column_name = 'mobile_number'""")
+	assert column[0][0] >= 140, column
+
+
 def test_the_same_mobile_and_name_reuses_the_patient(cleanup):
 	user = _sales_users(1)[0]
 	mobile = _mobile()
@@ -471,7 +576,7 @@ def test_the_form_refuses_what_the_google_forms_refused(cleanup):
 
 	token = _token(_sales_users(1)[0])[1]
 	bad_answers = [
-		_answers(patient_name=""), _answers(age=""), _answers(mobile="12345"), _answers(doctor=""),
+		_answers(patient_name=""), _answers(age=""), _answers(mobile="98abc"), _answers(doctor=""),
 		_answers(delivery_address=""), _answers(diagnosis=""), _answers(email=""), _answers(email="not-an-email"),
 		_answers(kind="Shopping Cart"), _answers(rent=[]), _answers(rent=[{"product": "Oxygen Concentrator"}]),
 		_answers(rent=[{"product": "Rocket", "duration": "7 days"}]),

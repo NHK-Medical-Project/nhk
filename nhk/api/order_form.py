@@ -45,6 +45,7 @@ Logged in, a sales person follows their orders through the Sales Person API
 from this module in V3.
 """
 
+import re
 import secrets
 
 import frappe
@@ -118,6 +119,8 @@ SUBMITS_PER_HOUR = 30
 REPEAT_HOURS = 24
 #: The office's numbers, as the form's header gives them.
 SUPPORT_NUMBERS = "8884880013 or 8884880024"
+#: A phone number the form takes (V3 ticket 44): any number of digits, an optional leading `+`.
+PHONE_NUMBER_PATTERN = re.compile(r"\+?[0-9]+")
 
 #: The Sales Order check set when the form made a new Customer on a mobile another one already has.
 POSSIBLE_DUPLICATE = "custom_possible_duplicate"
@@ -677,16 +680,25 @@ def _gender(value, other):
 
 
 def _mobile(value, label, required=False):
-	digits = "".join(c for c in cstr(value) if c.isdigit())
-	if not digits:
+	"""A phone number as the form stores it: digits, with a leading `+` if one was typed (V3 ticket 44).
+
+	The only rule is that it is a number, so Indian and international numbers both go in (owner, 19 Dec):
+	no length, no first digit. Spaces and dashes are dropped. An Indian number with its country code
+	(`+91 98450 12345`, `919845012345`) is stored as its 10 digits, as before, so the patient match and
+	the repeat check find it whichever way it was typed.
+	"""
+	number = re.sub(r"[\s-]", "", cstr(value))
+	if not number:
 		if required:
 			frappe.throw(_("{0} is required.").format(label))
 		return ""
+	if not PHONE_NUMBER_PATTERN.fullmatch(number):
+		frappe.throw(_("{0}: enter digits only, with a + in front for an international number.")
+			.format(label))
+	digits = number.lstrip("+")
 	if len(digits) == 12 and digits.startswith("91"):
-		digits = digits[2:]
-	if len(digits) != 10:
-		frappe.throw(_("{0}: enter a 10-digit mobile number.").format(label))
-	return digits
+		return digits[2:]
+	return number
 
 
 def _email(value):
@@ -757,10 +769,11 @@ def _customer_for(a):
 		"""
 		select name, customer_name, delivery_address, permanent_address, alternate_mobile_no
 		from `tabCustomer`
-		where disabled = 0 and replace(replace(mobile_number, ' ', ''), '+91', '') = %s
+		where disabled = 0 and replace(replace(mobile_number, ' ', ''), '-', '') in (%(mobile)s, %(with_code)s)
 		order by modified desc
 		""",
-		a.mobile,
+		# As `_mobile` stores it; a desk-typed Indian number may carry +91 and spaces (V3 ticket 44).
+		{"mobile": a.mobile, "with_code": "+91" + a.mobile},
 		as_dict=True,
 	)
 	patient = _name_key(a.patient_name)
