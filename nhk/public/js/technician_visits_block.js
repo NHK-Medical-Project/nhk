@@ -5,9 +5,9 @@
 //   Rejected, Completed -- with the patient's Payment Status and Mode Of
 //   Payment on each, and Reassign and Reschedule on the open ones. Data from
 //   `nhk.api.office.technician_visits`.
-// * **Pickups**, every rental still out with a patient whatever the date or
-//   category -- With Patient, To Assign, Assigned -- with the address to collect
-//   from, and Assign Pickup, Reassign and Reschedule. Data from
+// * **Pickups**, every rental marked Ready for Pickup whatever the date or
+//   category -- With Patient (all of them), To Assign, Assigned -- with the
+//   address to collect from, and Assign Pickup, Reassign and Reschedule. Data from
 //   `nhk.api.office.pickups`. Technicians assign sleep study pickups from the
 //   app at night (bench ADR-0006); this is the office's morning view of the
 //   result, and where it arranges every other pickup.
@@ -27,7 +27,7 @@ nhk.technician_visits_block = {
 		{ key: "Accepted", view: "day", color: "green", hint: __("Accepted and on the way.") },
 		{ key: "Rejected", view: "day", color: "red", hint: __("Handed back by the technician. Reassign them.") },
 		{ key: "Completed", view: "day", color: "gray", hint: __("Completed on the day.") },
-		{ key: "With Patient", view: "sleep", color: "blue", hint: __("Delivered, and no pickup arranged yet. Any date, any category.") },
+		{ key: "With Patient", view: "sleep", color: "blue", hint: __("Every order marked Ready for Pickup, assigned or not. Any date, any category.") },
 		{ key: "To Assign", view: "sleep", color: "red", hint: __("Ready for pickup, and no technician has it. Assign one.") },
 		{ key: "Assigned", view: "sleep", color: "green", hint: __("Pickups a technician has.") },
 	],
@@ -134,7 +134,7 @@ nhk.technician_visits_block = {
 	assign_pickup(row, reasons, done) {
 		const delivered = row.delivery_technician_name || row.delivery_technician_id;
 		const about = [row.customer_name, row.technician_category && __(row.technician_category),
-			delivered && __("delivered by {0}", [delivered])].filter(Boolean).join(" · ");
+			delivered && __("Technician {0}", [delivered])].filter(Boolean).join(" · ");
 		const dialog = new frappe.ui.Dialog({
 			title: __("Assign Pickup · {0}", [row.sales_order_id]),
 			fields: [
@@ -147,7 +147,7 @@ nhk.technician_visits_block = {
 					fieldname: "technician_category", fieldtype: "Link", options: "Technician Category",
 					label: __("Category"), reqd: 1, hidden: row.technician_category ? 1 : 0,
 					default: row.technician_category || "",
-					description: __("No delivery visit on this order to take it from. It sets the technician's pay."),
+					description: __("No Technician visit on this order to take it from. It sets the technician's pay."),
 				},
 				{
 					fieldname: "pickup_reason", fieldtype: "Select", label: __("Pickup Reason"),
@@ -206,7 +206,8 @@ nhk.technician_visits_block = {
 		const view = this.TABS.find((x) => x.key === tab).view;
 		const rows = view === "day"
 			? state.data.rows.filter((r) => tab === "Total" || r.group === tab)
-			: state.sleep.rows.filter((r) => r.group === tab);
+			// With Patient is every pickup row: To Assign and Assigned together.
+			: state.sleep.rows.filter((r) => tab === "With Patient" || r.group === tab);
 		return state.technician
 			? rows.filter((r) => this.technicians_of(r, view).includes(state.technician))
 			: rows;
@@ -282,7 +283,7 @@ nhk.technician_visits_block = {
 		}
 		const head = view === "day"
 			? [__("Visit"), __("Customer"), __("Technician"), __("Stage"), __("Payment Status"), __("Mode Of Payment"), ""]
-			: [__("Order"), __("Category"), __("Address"), __("Delivered"), __("Pickup"), ""];
+			: [__("Order"), __("Category"), __("Address"), __("Technician"), __("Pickup"), ""];
 		$el.find(".nhk-tv-rows").html(`<table class="table table-sm nhk-tv-table">
 			<thead><tr>${head.map((h) => `<th>${h}</th>`).join("")}</tr></thead>
 			<tbody>${rows.map((r) => (view === "day" ? this.row(r) : this.sleep_row(r))).join("")}</tbody>
@@ -355,7 +356,7 @@ nhk.technician_visits_block = {
 				<a href="/app/technician-visit-entry/${encodeURIComponent(p.name)}">${esc(p.technician_name || p.technician_id || "")}</a>
 				<span class="indicator-pill ${answer}">${__(p.technician_response)}</span>
 				<div class="text-muted small">${esc([when, p.slot ? __(p.slot) : ""].filter(Boolean).join(", "))}${
-					p.pickup_arranged_by ? " · " + __("arranged by the delivering technician") : ""}</div>
+					p.pickup_arranged_by ? " · " + __("arranged by the Technician at the patient's home") : ""}</div>
 				${p.technician_response === "Rejected" && p.rejection_reason
 					? `<div class="text-muted small">${esc(p.rejection_reason)}</div>` : ""}`;
 		}

@@ -139,27 +139,46 @@ def _collected(visit_names):
 # pickups: the Technician Visits block's pickup tabs
 # ---------------------------------------------------------------------------
 
-#: The block's tabs, in the order a rental moves through them.
+#: The block's tabs.
 #:
-#: * **With Patient** -- delivered, the order `Active`, no pickup arranged yet.
+#: * **With Patient** -- every order on To Assign or Assigned: each order
+#:   marked `Ready for Pickup`, assigned or not (V3 ticket 38, owner 18 Dec).
+#:   A rental still `Active` that nobody marked Ready for Pickup is on no tab.
 #: * **To Assign** -- the order is `Ready for Pickup` but nobody has the pickup:
 #:   the technician left it to the office (`nhk.api.pickup.ready_for_pickup`),
 #:   or the pickup technician rejected it.
 #: * **Assigned** -- a technician has the pickup and has not done it yet.
+#:
+#: A row's `group` is its own tab, To Assign or Assigned (`pickup_group`).
 PICKUP_GROUPS = ("With Patient", "To Assign", "Assigned")
+WITH_PATIENT = PICKUP_GROUPS[0]
+
+
+def pickup_group(order_status, pickup):
+	"""The tab of an order's own pickup -- To Assign or Assigned -- or None if
+	it is on no tab: nobody marked it Ready for Pickup and no pickup is out.
+
+	`pickup` is its open Pickup visit (`_open_pickups`), if any. Shared with the
+	phone's Pickups board (`nhk.api.ops.pickups`).
+	"""
+	from nhk.api.pickup import READY_FOR_PICKUP
+
+	if not pickup:
+		return "To Assign" if order_status == READY_FOR_PICKUP else None
+	return "To Assign" if pickup.technician_response == "Rejected" else "Assigned"
 
 
 @frappe.whitelist()
 def pickups():
-	"""Every rental still out with a patient, whatever its category, by where
+	"""Every rental waiting for its pickup, whatever its category, by where
 	its pickup stands, with the address to collect from.
 
-	Not limited to a day, unlike `technician_visits`: a device is out for days
-	or months, and the office needs to see all of them until they are back.
-	Every submitted Rental order in `Active` or `Ready for Pickup`, as the
-	phone's Pickups board (`nhk.api.ops.pickups`); the category is the latest
-	delivery's, blank on orders delivered before visits were recorded.
-	Gated as `technician_visits` is.
+	Not limited to a day, unlike `technician_visits`: the office needs to see
+	every one until it is collected. Every submitted Rental order marked
+	`Ready for Pickup`, and an `Active` one whose pickup is out
+	(`PICKUP_GROUPS`), as the phone's Pickups board (`nhk.api.ops.pickups`);
+	the category is the latest delivery's, blank on orders delivered before
+	visits were recorded. Gated as `technician_visits` is.
 	"""
 	return _pickups()
 
@@ -204,12 +223,9 @@ def _pickups(sleep_studies_only=False):
 	rows = []
 	for order in orders:
 		pickup = pickups.get(order.sales_order_id)
-		if order.order_status == DELIVERED_ORDER_STATUS and not pickup:
-			group = "With Patient"
-		elif not pickup or pickup.technician_response == "Rejected":
-			group = "To Assign"
-		else:
-			group = "Assigned"
+		group = pickup_group(order.order_status, pickup)
+		if not group:
+			continue
 		order["group"] = group
 		order["customer_name"] = (order.customer_name or "").strip()
 		order["delivery_technician_name"] = (order.delivery_technician_name or "").strip()
@@ -223,6 +239,7 @@ def _pickups(sleep_studies_only=False):
 	position = {group: i for i, group in enumerate(PICKUP_GROUPS)}
 	rows.sort(key=lambda r: (position[r["group"]], str(r.delivered_at or ""), r.sales_order_id))
 	counts = {group: sum(1 for r in rows if r["group"] == group) for group in PICKUP_GROUPS}
+	counts[WITH_PATIENT] = len(rows)
 	return {"counts": counts, "rows": rows, "pickup_reasons": pickup_reasons()}
 
 

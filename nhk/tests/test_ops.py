@@ -707,28 +707,60 @@ def _board(group, **kwargs):
 			return rows, page["counts"]
 
 
-def _tab_of(so):
+def _tabs_of(so):
+	"""Every Pickups tab that lists `so`, and its row on the first."""
 	from nhk.api.ops import PICKUP_TABS
 
+	tabs, found = [], None
 	for tab in PICKUP_TABS:
 		row = next((r for r in _board(tab, search=so)[0] if r["sales_order_id"] == so), None)
 		if row:
-			return tab, row
-	return None, None
+			tabs.append(tab)
+			found = found or row
+	return tabs, found
 
 
-def test_every_rental_out_with_a_patient_is_on_exactly_one_tab(cleanup):
-	from nhk.api.ops import PICKUP_ORDER_STATUSES, PICKUP_TABS
+def _tab_of(so):
+	"""The tab of the pickup's own state that lists `so` (To Assign or Assigned), and its row: With Patient,
+	which lists both, is left out."""
+	tabs, row = _tabs_of(so)
+	own = [tab for tab in tabs if tab != "With Patient"]
+	assert len(own) <= 1, tabs
+	return (own[0], row) if own else (None, None)
 
-	seen = []
-	for tab in PICKUP_TABS:
+
+def _open_pickup_orders():
+	return set(frappe.get_all("Technician Visit Entry", filters={"type": "Pickup", "status": "Assigned"},
+							  pluck="sales_order_id"))
+
+
+def test_with_patient_is_every_order_to_assign_or_assigned(cleanup):
+	"""V3 ticket 38: With Patient is To Assign + Assigned. To Assign and Assigned share no order."""
+	boards = {}
+	for tab in ("To Assign", "With Patient", "Assigned"):
 		rows, counts = _board(tab, limit=50)
 		assert len(rows) == counts[tab], (tab, len(rows), counts[tab])
-		assert all(r["group"] == tab for r in rows)
-		seen += [r["sales_order_id"] for r in rows]
-	expected = frappe.get_all("Sales Order", filters={
-		"docstatus": 1, "order_type": "Rental", "status": ("in", PICKUP_ORDER_STATUSES)}, pluck="name")
-	assert sorted(seen) == sorted(expected), (len(seen), len(expected))
+		boards[tab] = [r["sales_order_id"] for r in rows]
+	assert not set(boards["To Assign"]) & set(boards["Assigned"])
+	assert sorted(boards["With Patient"]) == sorted(boards["To Assign"] + boards["Assigned"]), (
+		len(boards["With Patient"]), len(boards["To Assign"]), len(boards["Assigned"]))
+	assert counts["With Patient"] == counts["To Assign"] + counts["Assigned"], counts
+
+
+def test_every_order_ready_for_pickup_is_with_the_patient_and_no_other_unless_its_pickup_is_out(cleanup):
+	"""V3 ticket 38: the board lists every rental marked Ready for Pickup, and of the others only those a
+	technician has the pickup of."""
+	from nhk.api.ops import PICKUP_ORDER_STATUSES
+
+	rows, _counts = _board("With Patient", limit=50)
+	shown = {r["sales_order_id"]: r for r in rows}
+	ready = set(frappe.get_all("Sales Order", filters={
+		"docstatus": 1, "order_type": "Rental", "status": "Ready for Pickup"}, pluck="name"))
+	assert ready <= set(shown), sorted(ready - set(shown))
+	out = _open_pickup_orders()
+	strays = [so for so, r in shown.items() if r["order_status"] != "Ready for Pickup" and so not in out]
+	assert not strays, strays
+	assert all(r["order_status"] in PICKUP_ORDER_STATUSES for r in rows)
 
 
 def test_with_patient_is_soonest_end_date_first(cleanup):
@@ -737,11 +769,23 @@ def test_with_patient_is_soonest_end_date_first(cleanup):
 	assert ends == sorted(ends)
 
 
-def test_an_active_rental_is_with_the_patient_and_offers_assign_pickup(cleanup):
+def test_an_active_rental_not_ready_for_pickup_is_on_no_tab(cleanup):
+	"""V3 ticket 38: an Active rental nobody marked Ready for Pickup is off the board; the order still offers
+	Assign Pickup."""
+	from nhk.api import ops
+
 	so = _rental(cleanup)
 	_delivered(cleanup, so)
-	tab, row = _tab_of(so)
-	assert tab == "With Patient" and row["actions"] == ["assign_pickup"], (tab, row and row["actions"])
+	assert _tabs_of(so) == ([], None)
+	assert "assign_pickup" in _as(office_only(), ops.sales_order, so)["actions"]
+
+
+def test_a_rental_ready_for_pickup_is_to_assign_and_with_the_patient(cleanup):
+	so = _rental(cleanup, status="Ready for Pickup")
+	_delivered(cleanup, so)
+	tabs, row = _tabs_of(so)
+	assert tabs == ["To Assign", "With Patient"], tabs
+	assert row["group"] == "To Assign" and row["actions"] == ["assign_pickup"], row
 	assert row["is_sleep_study"] is False
 
 
@@ -766,7 +810,7 @@ def test_assigning_a_pickup_readies_the_order_with_the_reason_the_office_picked(
 		"Pickup", ASSIGNEE, "Order", "Afternoon", "Pending"), visit.as_dict()
 	assert visit.owner == visit.assigned_by == office
 	assert result["order_status"] == "Ready for Pickup"
-	assert _tab_of(so)[0] == "Assigned"
+	assert _tabs_of(so)[0] == ["With Patient", "Assigned"]
 
 
 def test_a_pickup_without_a_remark_says_who_assigned_it_from_the_app(cleanup):
@@ -805,8 +849,9 @@ def test_a_rejected_pickup_goes_back_to_to_assign(cleanup):
 	finally:
 		frappe.set_user("Administrator")
 
-	tab, row = _tab_of(so)
-	assert tab == "To Assign" and row["pickup"]["technician_response"] == "Rejected", (tab, row and row["pickup"])
+	tabs, row = _tabs_of(so)
+	assert tabs == ["To Assign", "With Patient"] and row["pickup"]["technician_response"] == "Rejected", (
+		tabs, row and row["pickup"])
 	# The pickup visit still exists: it is reassigned (issue 05), not assigned again.
 	assert "assign_pickup" not in row["actions"]
 
@@ -1077,14 +1122,28 @@ def test_only_the_office_sees_and_moves_visits(cleanup):
 def test_sleep_study_pickups_are_the_desk_blocks_rows_with_actions(cleanup):
 	from nhk.api import office, ops
 
-	so = _rental(cleanup)
+	so = _rental(cleanup, status="Ready for Pickup")
 	_delivered(cleanup, so, category="Sleep Study Level 2")
 	phone = _office(ops.sleep_study_pickups)
 	desk = _office(office.sleep_study_pickups)
 	assert [r["sales_order_id"] for r in phone["rows"]] == [r["sales_order_id"] for r in desk["rows"]]
 	assert phone["counts"] == desk["counts"]
 	row = next(r for r in phone["rows"] if r["sales_order_id"] == so)
-	assert row["group"] == "With Patient" and row["actions"] == ["assign_pickup"], row
+	assert row["group"] == "To Assign" and row["actions"] == ["assign_pickup"], row
+
+
+def test_sleep_study_pickups_leave_out_a_study_not_ready_for_pickup(cleanup):
+	"""V3 ticket 38: With Patient is To Assign + Assigned, so a study nobody marked Ready for Pickup is on no
+	tab."""
+	from nhk.api import ops
+
+	so = _rental(cleanup)
+	_delivered(cleanup, so, category="Sleep Study Level 2")
+	board = _office(ops.sleep_study_pickups)
+	assert so not in [r["sales_order_id"] for r in board["rows"]]
+	counts = board["counts"]
+	assert counts["With Patient"] == counts["To Assign"] + counts["Assigned"] == len(board["rows"]), (
+		counts, len(board["rows"]))
 
 
 def test_a_sleep_study_pickup_needs_no_reason_and_gets_the_studys(cleanup):
@@ -1265,10 +1324,11 @@ def test_office_rows_and_the_order_carry_the_revenue_reports_kind(cleanup):
 	assert _as(office_only(), ops.sales_order, studies[0]["name"])["order"]["kind"] == report.SLEEP_STUDY
 
 
-def test_a_partially_closed_rental_is_on_the_pickups_board_and_assignable(cleanup):
+def test_a_partially_closed_rental_is_assignable_from_the_orders_list(cleanup):
+	"""V3 ticket 18 (B4). Since V3 ticket 38 it is off the Pickups board until it is marked Ready for Pickup, as
+	an Active rental is."""
 	so = _rental(cleanup, status="Partially Closed")
-	tab, row = _tab_of(so)
-	assert tab == "With Patient" and row["actions"] == ["assign_pickup"], (tab, row and row["actions"])
+	assert _tabs_of(so) == ([], None)
 	month = str(frappe.db.get_value("Sales Order", so, "transaction_date"))[:7]
 	listed = next(r for r in _list(month=month, search=so)["rows"] if r["name"] == so)
 	assert listed["actions"] == ["assign_pickup"], listed

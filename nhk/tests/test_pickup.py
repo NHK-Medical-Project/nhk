@@ -380,7 +380,7 @@ def test_the_block_follows_a_study_from_patient_to_pickup(cleanup):
 
 	so = _order(cleanup)
 	delivery = _delivery(cleanup, so)
-	assert _group_of(so) == "With Patient"
+	assert _group_of(so) is None, "a study nobody marked Ready for Pickup is on the block (V3 ticket 38)"
 
 	frappe.set_user(PILOT_USER)
 	staff.ready_for_pickup(delivery)
@@ -418,7 +418,7 @@ def test_the_pickups_board_shows_every_category_with_its_address(cleanup):
 	"""`office.pickups`, the block's board: every rental out, not only sleep studies."""
 	from nhk.api import office
 
-	so = _order(cleanup)
+	so = _order(cleanup, status="Ready for Pickup")
 	cleanup.restore("Sales Order", so, "permanent_address_link")
 	cleanup.restore("Sales Order", so, "permanent_address")
 	frappe.db.set_value("Sales Order", so, {"permanent_address_link": None,
@@ -427,8 +427,29 @@ def test_the_pickups_board_shows_every_category_with_its_address(cleanup):
 	frappe.set_user(OFFICE_USER)
 	row = next((r for r in office.pickups()["rows"] if r["sales_order_id"] == so), None)
 	assert row and row["delivery_visit"] == delivery
-	assert row["group"] == "With Patient" and not row["is_sleep_study"]
+	assert row["group"] == "To Assign" and not row["is_sleep_study"]
 	assert row["address"] == "12 Gandhi Road\nVijayawada"
+
+
+def test_with_patient_is_every_order_to_assign_or_assigned(cleanup):
+	"""V3 ticket 38: the block's With Patient card lists every order marked Ready for Pickup, assigned or not:
+	each row is To Assign or Assigned, and With Patient counts them all."""
+	from nhk.api import office
+
+	so = _order(cleanup)
+	_delivery(cleanup, so, category="Order")
+	frappe.set_user(OFFICE_USER)
+	board = office.pickups()
+	rows, counts = board["rows"], board["counts"]
+	assert so not in [r["sales_order_id"] for r in rows], "an Active rental is on the block"
+	assert {r["group"] for r in rows} <= {"To Assign", "Assigned"}, {r["group"] for r in rows}
+	for group in ("To Assign", "Assigned"):
+		assert counts[group] == len([r for r in rows if r["group"] == group]), (group, counts)
+	assert counts["With Patient"] == len(rows) == counts["To Assign"] + counts["Assigned"], (counts, len(rows))
+	assert all(r["order_status"] == "Ready for Pickup" or r["pickup"] for r in rows)
+	ready = set(frappe.get_all("Sales Order", filters={
+		"docstatus": 1, "order_type": "Rental", "status": "Ready for Pickup"}, pluck="name"))
+	assert ready <= {r["sales_order_id"] for r in rows}, sorted(ready - {r["sales_order_id"] for r in rows})
 
 
 def test_the_block_and_the_desk_assign_are_the_offices(cleanup):

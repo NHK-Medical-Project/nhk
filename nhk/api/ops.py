@@ -692,8 +692,12 @@ PICKUP_ORDER_STATUSES = ITEM_PICKUP_ORDER_STATUSES
 #:
 #: * **To Assign** -- the order is `Ready for Pickup` and nobody has the pickup,
 #:   or the technician who had it rejected it.
-#: * **With Patient** -- `Active` or `Partially Closed` with no pickup arranged. Soonest `end_date` first.
+#: * **With Patient** -- every order on To Assign or Assigned: each order marked `Ready for Pickup`, assigned or
+#:   not (V3 ticket 38, owner 18 Dec). Soonest `end_date` first. An `Active` or `Partially Closed` rental nobody
+#:   marked Ready for Pickup is on no tab; the Sales Orders list still offers its Assign Pickup.
 #: * **Assigned** -- a technician has the pickup and has not done it yet.
+#:
+#: The desk block's own rule (`nhk.api.office.pickup_group`). A row's `group` is To Assign or Assigned.
 PICKUP_TABS = ("To Assign", "With Patient", "Assigned")
 
 
@@ -703,15 +707,17 @@ def pickups(group=None, search=None, cursor=None, limit=PAGE_SIZE):
 
 	`office.sleep_study_pickups` widened from sleep studies to every submitted
 	Rental order out with a patient (`PICKUP_ORDER_STATUSES`; 368 Active or Ready for Pickup on nhk.local,
-	2026-10-10), so it reads them all, groups them, and pages in memory. Sleep
-	studies are marked with `is_sleep_study`, from their latest delivery.
+	2026-10-10). It reads them all, keeps those on a tab (`office.pickup_group`: marked Ready for Pickup,
+	or a pickup out; 2 of 433 on nhk-test.local, 2026-12-19), and pages in memory. A row's `group` is To
+	Assign or Assigned, also on the With Patient tab, which lists both. Sleep studies are marked with
+	`is_sleep_study`, from their latest delivery.
 
 	`search` is the Sales Orders list's: order, customer name, or mobile.
 	`cursor` is an offset into the tab, `next_cursor` the next one.
 	"""
 	require_office()
 
-	from nhk.api.office import _open_pickups
+	from nhk.api.office import WITH_PATIENT, _open_pickups, pickup_group
 	from nhk.api.pickup import SLEEP_STUDY_PREFIX
 
 	group = group or PICKUP_TABS[0]
@@ -740,12 +746,9 @@ def pickups(group=None, search=None, cursor=None, limit=PAGE_SIZE):
 	tabs = {tab: [] for tab in PICKUP_TABS}
 	for row in orders:
 		pickup = open_pickups.get(row.sales_order_id)
-		if row.order_status != READY_FOR_PICKUP and not pickup:
-			tab = "With Patient"
-		elif not pickup or pickup.technician_response == "Rejected":
-			tab = "To Assign"
-		else:
-			tab = "Assigned"
+		tab = pickup_group(row.order_status, pickup)
+		if not tab:
+			continue
 		row["group"] = tab
 		row["pickup"] = pickup
 		row["is_sleep_study"] = (row.technician_category or "").startswith(SLEEP_STUDY_PREFIX)
@@ -755,6 +758,7 @@ def pickups(group=None, search=None, cursor=None, limit=PAGE_SIZE):
 			frappe._dict(name=row.sales_order_id, order_type=row.order_type, status=row.order_status),
 			has_open_pickup=bool(pickup))
 		tabs[tab].append(row)
+		tabs[WITH_PATIENT].append(row)
 
 	far = "9999-12-31"
 	tabs["To Assign"].sort(key=lambda r: (str(r.pickup_date or far), r.sales_order_id))
@@ -878,7 +882,8 @@ def sleep_study_pickups():
 	"""Every sleep study still out with a patient: `nhk.api.office.sleep_study_pickups`.
 
 	The desk block's second group -- With Patient, To Assign, Assigned -- row
-	for row, with the phone's `actions`: `assign_pickup` while no pickup is out,
+	for row (each row's `group` is To Assign or Assigned; With Patient counts
+	them all), with the phone's `actions`: `assign_pickup` while no pickup is out,
 	and the pickup visit's own `reassign` / `reschedule` once one is.
 	"""
 	require_office()
