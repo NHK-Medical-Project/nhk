@@ -45,7 +45,6 @@ Logged in, a sales person follows their orders through the Sales Person API
 from this module in V3.
 """
 
-import re
 import secrets
 
 import frappe
@@ -407,9 +406,6 @@ def referrer_values(doctor, order=None):
 # the office's copy (user, 2026-10-26)
 # ---------------------------------------------------------------------------
 
-#: Order Type → the print format the office's other order mails attach (ERPNext fork).
-PRINT_FORMATS = {"Sales": "Nhk Sales Order"}
-DEFAULT_PRINT_FORMAT = "Nhk Rental Order"
 #: Formatted for reading; every other answer goes in as typed, escaped.
 DATE_TYPES = ("Date", "Time", "Datetime")
 
@@ -424,8 +420,9 @@ def email_copy(name):
 
 	Recipients are *Sales Order Email Notification CC* (enabled Users only), sent
 	from its *Email Account* (else the default outgoing one). The body holds every
-	answer; the order's print is attached as a PDF. Subject and PDF name are the patient and "Order" or "Sleep
-	Study" (`_copy_title`, V3 ticket 37); the order number is only in the link to the order.
+	answer, so nothing is attached: no PDF of the order (owner, 19 Dec, V3 ticket 42). The subject is the
+	patient and "Order" or "Sleep Study" (`_copy_title`, V3 ticket 37); the order number is only in the link to
+	the order.
 
 	**One mail, everyone in To, one SMTP send** (user, 2026-11-20). Not the Email
 	Queue: it sends a multi-recipient mail as one SMTP send per recipient, all with
@@ -440,7 +437,7 @@ def email_copy(name):
 	if not recipients:
 		return
 
-	# The form is public, so the job runs as the guest who filled it; printing needs a reader.
+	# The form is public, so the job runs as the guest who filled it; the order is read and noted as Administrator.
 	frappe.set_user("Administrator")
 	order = frappe.get_doc(ORDER, name)
 	account = _email_account(settings)
@@ -450,7 +447,6 @@ def email_copy(name):
 		sender=account.default_sender,
 		subject=title,
 		msg=_copy_body(order),
-		attachments=_copy_pdf(order, title),
 		email_account=account,
 		expose_recipients="header",
 	)
@@ -478,7 +474,7 @@ def _smtp_send(account, recipients, message):
 
 
 def _copy_title(order):
-	"""The copy's subject and its PDF's name: the patient, then "Sleep Study" or "Order" (V3 ticket 37).
+	"""The copy's subject: the patient, then "Sleep Study" or "Order" (V3 ticket 37).
 
 	The client files these mails under Gmail labels on those two words. With form answers, the form's test
 	decides: Sleep Study Test (the Sleep Study Form, or Diagnostic Study → Sleep Study Test; an order raised in
@@ -520,28 +516,6 @@ def _copy_body(order):
 	return (f"<p>{_('A new order came in through the order form.')}</p>"
 		f"<table border='1' cellpadding='5' cellspacing='0'>{cells}</table>"
 		f"<p><a href='{link}'>{_('Open the order')}</a></p>")
-
-
-#: What a file name cannot hold on the office's computers; each run of them becomes a space.
-NOT_IN_FILE_NAMES = re.compile(r'[\\/:*?"<>|\x00-\x1f]+')
-
-
-def _copy_pdf(order, title):
-	"""The order's NHK print as a PDF named `title`, else none (the body holds every answer).
-
-	Neither NHK print shows the order number (patch `nhk_prints_without_order_number`, V3 ticket 37), and the
-	Rental print prints a draft with no rental period yet. Frappe's Standard print is never attached instead: it
-	heads every page with the order number.
-	"""
-	try:
-		pdf = frappe.get_print(ORDER, order.name, PRINT_FORMATS.get(order.order_type, DEFAULT_PRINT_FORMAT),
-			doc=order, as_pdf=True, no_letterhead=1)
-	except Exception:
-		frappe.log_error(title="Order form copy: print failed", message=frappe.get_traceback(),
-			reference_doctype=ORDER, reference_name=order.name)
-		return []
-	name = " ".join(NOT_IN_FILE_NAMES.sub(" ", title).split()) or "Order"
-	return [{"fname": f"{name}.pdf", "fcontent": pdf}]
 
 
 def _read(form):

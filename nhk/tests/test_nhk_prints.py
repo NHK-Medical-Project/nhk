@@ -3,8 +3,8 @@ patch that makes them so (`nhk.patches.v3_0.nhk_prints_without_order_number`).
 
 Run:  cd ~/bench-nhk/sites && ../env/bin/python ../apps/nhk/nhk/tests/test_nhk_prints.py
 
-Needs the patch run on the site (migrate). Renders HTML only, so it needs no wkhtmltopdf; `test_order_form`
-checks the PDF the office's copy attaches. The only record a test makes is a form draft, deleted afterwards.
+Needs the patch run on the site (migrate). Renders HTML only, so it needs no wkhtmltopdf. The only record a
+test makes is a form draft, deleted afterwards.
 """
 
 import json
