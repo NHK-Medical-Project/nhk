@@ -95,7 +95,8 @@
    "fieldname": "sales_order_id",
    "fieldtype": "Link",
    "label": "Sales Order Id",
-   "options": "Sales Order"
+   "options": "Sales Order",
+   "search_index": 1
   },
   {
    "default": "Service",
@@ -474,7 +475,7 @@
  ],
  "index_web_pages_for_search": 1,
  "links": [],
- "modified": "2026-11-23 12:00:00.000000",
+ "modified": "2026-12-19 12:00:00.000000",
  "modified_by": "Administrator",
  "module": "nhk",
  "name": "Technician Visit Entry",

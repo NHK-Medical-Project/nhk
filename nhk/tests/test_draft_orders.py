@@ -83,10 +83,12 @@ def _page_query():
 	script = _shipped("Custom HTML Block")[NAME]["script"]
 	fields = re.search(r"fields:\s*\[(.*?)\]", script, re.S)
 	assert fields, "no fields list in the block's script"
+	filters = re.search(r"const filters = (\[.*?\]);", script)
+	assert filters, "no filters in the block's script"
 	return {
 		"doctype": "Sales Order",
 		"fields": json.dumps(re.findall(r'"([^"]+)"', fields.group(1))),
-		"filters": json.dumps([["docstatus", "=", 0]]),
+		"filters": json.dumps(json.loads(filters.group(1))),
 		"order_by": "creation desc",
 		"limit": 1000,
 	}
@@ -212,6 +214,49 @@ def test_a_sales_person_still_cannot_read_drafts_through_the_page(cleanup):
 		pass
 	else:
 		raise AssertionError("a Sales Person read %d drafts through the page" % len(rows))
+
+
+# --------------------------------------------------------------------------
+# V3 ticket 40: drafts read through an index
+# --------------------------------------------------------------------------
+
+def test_the_page_reads_the_drafts_through_an_index_not_every_order(cleanup):
+	"""V3 ticket 40: the page's query finds the drafts by `docstatus` and takes them newest first from the same
+	index, so it reads the 16 drafts, not every Sales Order newest first: 93 pages instead of 82,513 on
+	nhk-test.local, which live's small buffer pool must read from disk."""
+	from frappe.desk.reportview import get_form_params
+
+	assert ["docstatus", "creation"] in _sales_order_indexes().values(), _sales_order_indexes()
+	form_dict, frappe.local.form_dict = frappe.local.form_dict, frappe._dict(_page_query())
+	try:
+		args = get_form_params()
+	finally:
+		frappe.local.form_dict = form_dict
+	query = frappe.get_list(**{**args, "run": 0})
+	plan = frappe.db.sql("explain " + query, as_dict=True)
+	orders = next(p for p in plan if p["table"] == "tabSales Order")
+	assert orders["type"] == "ref" and orders["key"], plan
+	assert "filesort" not in (orders["Extra"] or ""), plan
+	drafts = frappe.get_all("Sales Order", filters={"docstatus": 0}, pluck="name", limit=0)
+	assert sorted({r["name"] for r in _page_rows()}) == sorted(drafts), "the page lists other orders than the drafts"
+
+
+def test_a_migrate_or_a_fresh_install_adds_the_drafts_index(cleanup):
+	from nhk.patches.v3_0 import index_draft_sales_orders as patch
+
+	app = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+	assert "nhk.patches.v3_0.index_draft_sales_orders" in open(os.path.join(app, "patches.txt")).read().split()
+	assert "nhk.patches.v3_0.index_draft_sales_orders.execute" in frappe.get_hooks("after_install", app_name="nhk")
+	patch.execute()  # a second run changes nothing
+	assert list(_sales_order_indexes().values()).count(["docstatus", "creation"]) == 1, _sales_order_indexes()
+
+
+def _sales_order_indexes():
+	"""Each index of `tabSales Order` by name: its columns, in order."""
+	indexes = {}
+	for row in frappe.db.sql("show index from `tabSales Order`", as_dict=True):
+		indexes.setdefault(row.Key_name, []).append((row.Seq_in_index, row.Column_name))
+	return {name: [column for _seq, column in sorted(columns)] for name, columns in indexes.items()}
 
 
 if __name__ == "__main__":

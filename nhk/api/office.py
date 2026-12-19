@@ -27,6 +27,7 @@ Gated on `share` on Technician Visit Entry, the permission that already means
 import frappe
 from frappe.utils import add_days, flt, getdate, today
 
+from nhk.api.pickup import READY_FOR_PICKUP
 from nhk.api.staff import _DONE_IN_MONTH, _OPEN_FOR_MONTH
 from nhk.api.visits import _describe
 
@@ -153,6 +154,14 @@ def _collected(visit_names):
 PICKUP_GROUPS = ("With Patient", "To Assign", "Assigned")
 WITH_PATIENT = PICKUP_GROUPS[0]
 
+#: Whether a rental out with a patient `so` is on a tab, in SQL: `pickup_group` is not None, marked Ready for
+#: Pickup or its pickup out (the open Pickup visit of `_open_pickups`); change the three together. The boards
+#: ask it before looking up each order's latest delivery, so they read only the orders they show (V3 ticket
+#: 40); they read every Active rental and dropped 422 of 423 on nhk-test.local (19 Dec).
+ON_A_PICKUP_TAB = f"""(so.status = '{READY_FOR_PICKUP}' or so.name in (
+	select p.sales_order_id from `tabTechnician Visit Entry` p
+	where p.type = 'Pickup' and p.status = 'Assigned'))"""
+
 
 def pickup_group(order_status, pickup):
 	"""The tab of an order's own pickup -- To Assign or Assigned -- or None if
@@ -194,14 +203,9 @@ def _pickups(sleep_studies_only=False):
 	frappe.has_permission("Technician Visit Entry", "share", throw=True)
 
 	from nhk.api import addresses
-	from nhk.api.pickup import (
-		DELIVERED_ORDER_STATUS,
-		READY_FOR_PICKUP,
-		SLEEP_STUDY_PREFIX,
-		pickup_reasons,
-	)
+	from nhk.api.pickup import DELIVERED_ORDER_STATUS, SLEEP_STUDY_PREFIX, pickup_reasons
 
-	# The latest delivery on each order still out.
+	# The latest delivery on each order still out and on a tab.
 	orders = frappe.db.sql(
 		f"""select so.name as sales_order_id, so.status as order_status, so.customer_name,
 			so.pickup_date, so.pickup_reason, so.permanent_address_link, so.permanent_address,
@@ -214,7 +218,8 @@ def _pickups(sleep_studies_only=False):
 			where d2.sales_order_id = so.name and d2.type = 'Delivery' and d2.status != 'Assigned'
 				{"and d2.technician_category like %(prefix)s" if sleep_studies_only else ""}
 			order by d2.creation desc limit 1)
-		where so.docstatus = 1 and so.order_type = 'Rental' and so.status in %(statuses)s""",
+		where so.docstatus = 1 and so.order_type = 'Rental' and so.status in %(statuses)s
+			and {ON_A_PICKUP_TAB}""",
 		{"prefix": SLEEP_STUDY_PREFIX + "%", "statuses": (DELIVERED_ORDER_STATUS, READY_FOR_PICKUP)},
 		as_dict=True,
 	)

@@ -25,13 +25,22 @@ ITEM_FIELDS = ("child_status", "pickup_date", "pickup_reason", "pickup_remark",
 def _order(cleanup, status="Active"):
 	"""A real rental order with no open pickup, set to `status` for the test and
 	put back afterwards."""
-	so = frappe.db.sql("""
+	return _orders(cleanup, [status])[0]
+
+
+def _orders(cleanup, statuses):
+	"""`_order` for each of `statuses`, a different order each."""
+	found = frappe.db.sql_list("""
 		select so.name from `tabSales Order` so
 		where so.order_type = 'Rental' and so.docstatus = 1
 		  and not exists (select 1 from `tabTechnician Visit Entry` v
 						  where v.sales_order_id = so.name and v.type = 'Pickup' and v.status = 'Assigned')
-		order by so.modified desc limit 1""")[0][0]
+		order by so.modified desc limit %s""", len(statuses))
+	assert len(found) == len(statuses), found
+	return [_set_status(cleanup, so, status) for so, status in zip(found, statuses)]
 
+
+def _set_status(cleanup, so, status):
 	for field in ORDER_FIELDS:
 		cleanup.restore("Sales Order", so, field)
 	for item in frappe.get_all("Sales Order Item", filters={"parent": so}, pluck="name"):
@@ -469,6 +478,151 @@ def test_the_block_and_the_desk_assign_are_the_offices(cleanup):
 		finally:
 			_forget_what_it_made(cleanup, so)
 		raise AssertionError("a technician got through an office-only call")
+
+
+# --------------------------------------------------------------------------
+# V3 ticket 40: the boards read only the orders they show, each delivery through the visits' index
+# --------------------------------------------------------------------------
+
+#: The office board's orders before V3 ticket 40: every Active and Ready for Pickup rental, each with its
+#: latest delivery, read whether or not it is on a tab.
+_OLD_BOARD = """select so.name as sales_order_id, so.status as order_status, d.name as delivery_visit,
+		d.technician_category, coalesce(d.completed_at, d.technician_update_datetime, d.modified) as delivered_at
+	from `tabSales Order` so
+	{join} `tabTechnician Visit Entry` d on d.name = (
+		select d2.name from `tabTechnician Visit Entry` d2
+		where d2.sales_order_id = so.name and d2.type = 'Delivery' and d2.status != 'Assigned'
+			{sleep}
+		order by d2.creation desc limit 1)
+	where so.docstatus = 1 and so.order_type = 'Rental' and so.status in %(statuses)s"""
+
+
+def _old_board(sleep_studies_only=False):
+	"""What the office board showed before V3 ticket 40: `_board_rows` of the old query."""
+	from nhk.api import office
+	from nhk.api.pickup import DELIVERED_ORDER_STATUS, READY_FOR_PICKUP, SLEEP_STUDY_PREFIX
+
+	orders = frappe.db.sql(_OLD_BOARD.format(
+		join="join" if sleep_studies_only else "left join",
+		sleep="and d2.technician_category like %(prefix)s" if sleep_studies_only else ""),
+		{"prefix": SLEEP_STUDY_PREFIX + "%", "statuses": (DELIVERED_ORDER_STATUS, READY_FOR_PICKUP)}, as_dict=True)
+	pickups = office._open_pickups([o.sales_order_id for o in orders])
+	rows = []
+	for order in orders:
+		pickup = pickups.get(order.sales_order_id)
+		group = office.pickup_group(order.order_status, pickup)
+		if group:
+			rows.append((order.sales_order_id, group, order.delivery_visit, order.technician_category,
+				str(order.delivered_at or ""), pickup and pickup.name))
+	return sorted(rows)
+
+
+def _board_rows(board):
+	return sorted((r["sales_order_id"], r["group"], r["delivery_visit"], r["technician_category"],
+		str(r["delivered_at"] or ""), r["pickup"] and r["pickup"]["name"]) for r in board["rows"])
+
+
+def _pickup(cleanup, so, response="Accepted", technician=OTHER_TECH):
+	"""An open pickup on `so` that `technician` has `response`ed: Accepted, Pending or Rejected."""
+	frappe.set_user(OFFICE_USER)
+	doc = frappe.get_doc({
+		"doctype": "Technician Visit Entry", "technician_id": technician, "sales_order_id": so, "type": "Pickup",
+		"status": "Assigned", "technician_category": "Order", "kilometers": 5,
+		"technician_response": "" if response == "Pending" else response,
+	}).insert(ignore_permissions=True)
+	cleanup.add("Technician Visit Entry", doc.name)
+	return doc.name
+
+
+def _every_kind_of_rental(cleanup):
+	"""One rental of each kind the boards must tell apart, with its delivery done: Active with no pickup (on no
+	tab), Active with its pickup out, Ready for Pickup with none, Ready for Pickup with its pickup rejected, a
+	sleep study Ready for Pickup with its pickup out, and Partially Closed with its pickup out (on the phone's
+	board only). Returns them by kind."""
+	kinds = ("active", "active_out", "ready", "ready_rejected", "sleep_out", "partly_out")
+	statuses = ("Active", "Active", "Ready for Pickup", "Ready for Pickup", "Ready for Pickup", "Partially Closed")
+	orders = dict(zip(kinds, _orders(cleanup, statuses)))
+	for kind, so in orders.items():
+		_delivery(cleanup, so, category="Sleep Study Level 2" if kind == "sleep_out" else "Order")
+	_pickup(cleanup, orders["active_out"])
+	_pickup(cleanup, orders["partly_out"])
+	_pickup(cleanup, orders["ready_rejected"], response="Rejected")
+	_pickup(cleanup, orders["sleep_out"], response="Pending")
+	return orders
+
+
+def _orders_read(fn):
+	"""Call `fn`. Returns what it returned, the orders its Sales Order query read, and that query with its
+	values."""
+	sql, read, asked = frappe.db.sql, [], []
+
+	def recording(query, values=(), *args, **kwargs):
+		out = sql(query, values, *args, **kwargs)
+		if "from `tabSales Order` so" in " ".join(str(query).split()):
+			read.extend(r["sales_order_id"] if isinstance(r, dict) else r[0] for r in out)
+			asked.append((query, values))
+		return out
+
+	frappe.db.sql = recording
+	try:
+		return fn(), read, asked[0]
+	finally:
+		frappe.db.sql = sql
+
+
+def test_the_boards_show_the_same_rows_as_before(cleanup):
+	"""V3 ticket 40: the boards read fewer orders, and show exactly what they showed: every kind of rental, and
+	every real order on this site."""
+	from nhk.api import office
+
+	orders = _every_kind_of_rental(cleanup)
+	frappe.set_user(OFFICE_USER)
+	board, old = _board_rows(office.pickups()), _old_board()
+	assert board == old, (sorted(set(old) - set(board)), sorted(set(board) - set(old)))
+	shown = {row[0]: row[1] for row in board}
+	assert orders["active"] not in shown and orders["partly_out"] not in shown
+	assert {so: shown.get(so) for kind, so in orders.items() if kind not in ("active", "partly_out")} == {
+		orders["active_out"]: "Assigned", orders["ready"]: "To Assign", orders["ready_rejected"]: "To Assign",
+		orders["sleep_out"]: "Assigned"}, shown
+
+	sleep, old = _board_rows(office.sleep_study_pickups()), _old_board(sleep_studies_only=True)
+	assert sleep == old, (sorted(set(old) - set(sleep)), sorted(set(sleep) - set(old)))
+	assert [row[0] for row in sleep if row[0] in orders.values()] == [orders["sleep_out"]], sleep
+
+
+def test_the_boards_read_only_the_orders_they_show(cleanup):
+	"""V3 ticket 40: an Active rental nobody marked Ready for Pickup, with no pickup out, is on no tab (V3 ticket
+	38), so the board does not read it, nor look up its delivery. 422 of 423 such rentals on nhk-test.local
+	(19 Dec)."""
+	from nhk.api import office
+
+	orders = _every_kind_of_rental(cleanup)
+	frappe.set_user(OFFICE_USER)
+	for call in (office.pickups, office.sleep_study_pickups):
+		board, read, _query = _orders_read(call)
+		assert sorted(read) == sorted(r["sales_order_id"] for r in board["rows"]), call.__name__
+		assert orders["active"] not in read and orders["partly_out"] not in read, call.__name__
+	assert orders["sleep_out"] in read
+
+
+def test_each_delivery_is_found_through_the_visits_sales_order_index(cleanup):
+	"""V3 ticket 40: the board's latest delivery per order, and its open pickups, are looked up by the visits'
+	`sales_order_id` index. Without it MariaDB walked every visit by `creation` for each order: 5.8 s on
+	nhk-test.local, 6 s on live."""
+	from nhk.api import office
+
+	assert frappe.get_meta("Technician Visit Entry").get_field("sales_order_id").search_index
+	assert frappe.db.get_column_index("tabTechnician Visit Entry", "sales_order_id", unique=False)
+	_every_kind_of_rental(cleanup)
+	frappe.set_user(OFFICE_USER)
+	for call in (office.pickups, office.sleep_study_pickups):
+		_board, _read, (query, values) = _orders_read(call)
+		plan = frappe.db.sql("explain " + query, values, as_dict=True)
+		visits = [p for p in plan if p["table"] in ("d2", "p")]
+		assert visits, plan
+		for p in visits:
+			assert p["type"] in ("ref", "eq_ref", "index_subquery", "unique_subquery"), plan
+			assert p["key"] and p["key"] != "creation", plan
 
 
 if __name__ == "__main__":

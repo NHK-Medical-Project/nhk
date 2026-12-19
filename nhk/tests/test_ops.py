@@ -1347,6 +1347,78 @@ def test_pickups_due_takes_every_rental_out_with_a_patient(cleanup):
 	assert statuses <= set(ops.PICKUP_ORDER_STATUSES), statuses
 
 
+# --------------------------------------------------------------------------
+# V3 ticket 40: the Pickups board reads only the orders it shows
+# --------------------------------------------------------------------------
+
+#: The Pickups board's orders before V3 ticket 40: every rental out with a patient, each with its latest
+#: delivery, read whether or not it is on a tab.
+_OLD_PICKUPS = """select so.name as sales_order_id, so.status as order_status, d.name as delivery_visit,
+		d.technician_category
+	from `tabSales Order` so
+	left join `tabTechnician Visit Entry` d on d.name = (
+		select d2.name from `tabTechnician Visit Entry` d2
+		where d2.sales_order_id = so.name and d2.type = 'Delivery'
+		order by d2.creation desc limit 1)
+	where so.docstatus = 1 and so.order_type = 'Rental' and so.status in %(statuses)s"""
+
+
+def _old_pickup_tabs():
+	"""Each tab's orders as the board listed them before V3 ticket 40, in the board's own order."""
+	from nhk.api import office, ops
+
+	orders = frappe.db.sql(_OLD_PICKUPS, {"statuses": ops.PICKUP_ORDER_STATUSES}, as_dict=True)
+	pickups = office._open_pickups([o.sales_order_id for o in orders])
+	tabs = {tab: [] for tab in ops.PICKUP_TABS}
+	for order in orders:
+		pickup = pickups.get(order.sales_order_id)
+		tab = office.pickup_group(order.order_status, pickup)
+		if tab:
+			row = (order.sales_order_id, tab, order.delivery_visit, order.technician_category, pickup and pickup.name)
+			tabs[tab].append(row)
+			tabs[office.WITH_PATIENT].append(row)
+	return {tab: sorted(rows) for tab, rows in tabs.items()}
+
+
+def test_the_pickups_board_shows_the_same_rows_as_before(cleanup):
+	"""V3 ticket 40: each tab lists exactly the orders it listed before, with the same delivery and pickup and
+	the same counts: every kind of rental (`test_pickup._every_kind_of_rental`), and every real order on this
+	site."""
+	from test_pickup import _every_kind_of_rental
+
+	from nhk.api import ops
+
+	orders = _every_kind_of_rental(cleanup)
+	old = _old_pickup_tabs()
+	for tab in ops.PICKUP_TABS:
+		rows, counts = _board(tab, limit=100)
+		got = sorted((r["sales_order_id"], r["group"], r["delivery_visit"], r["technician_category"],
+			r["pickup"] and r["pickup"]["name"]) for r in rows)
+		assert got == old[tab], (tab, sorted(set(old[tab]) - set(got)), sorted(set(got) - set(old[tab])))
+		assert counts == {t: len(old[t]) for t in ops.PICKUP_TABS}, (counts, {t: len(old[t]) for t in old})
+	assert orders["active"] not in {row[0] for row in old["With Patient"]}
+	assert orders["partly_out"] in {row[0] for row in old["Assigned"]}
+
+
+def test_the_pickups_board_reads_only_the_orders_it_shows(cleanup):
+	"""V3 ticket 40: an Active or Partially Closed rental with no pickup out and not marked Ready for Pickup is
+	on no tab, so the board does not read it, nor look up its delivery; a search reads only the orders it
+	finds on a tab too."""
+	from test_pickup import _every_kind_of_rental, _orders_read
+
+	from nhk.api import ops
+
+	orders = _every_kind_of_rental(cleanup)
+	for search in (None, orders["active"]):
+		page, read, _query = _orders_read(lambda: _as(office_only(), ops.pickups, group="With Patient",
+			limit=100, search=search))
+		assert sorted(read) == sorted(r["sales_order_id"] for r in page["rows"]), search
+		assert page["counts"]["With Patient"] == len(read), (page["counts"], len(read))
+		assert orders["active"] not in read, search
+		if search is None:
+			assert {orders["ready"], orders["partly_out"]} <= set(read), read
+
+
 if __name__ == "__main__":
 	import harness
 	raise SystemExit(harness.run(sys.modules[__name__]))

@@ -707,8 +707,9 @@ def pickups(group=None, search=None, cursor=None, limit=PAGE_SIZE):
 
 	`office.sleep_study_pickups` widened from sleep studies to every submitted
 	Rental order out with a patient (`PICKUP_ORDER_STATUSES`; 368 Active or Ready for Pickup on nhk.local,
-	2026-10-10). It reads them all, keeps those on a tab (`office.pickup_group`: marked Ready for Pickup,
-	or a pickup out; 2 of 433 on nhk-test.local, 2026-12-19), and pages in memory. A row's `group` is To
+	2026-10-10). It reads only those on a tab (`office.ON_A_PICKUP_TAB`, `office.pickup_group`: marked
+	Ready for Pickup, or a pickup out; 2 of 433 on nhk-test.local, 2026-12-19; V3 ticket 40), and pages in
+	memory. A row's `group` is To
 	Assign or Assigned, also on the With Patient tab, which lists both. Sleep studies are marked with
 	`is_sleep_study`, from their latest delivery.
 
@@ -717,7 +718,7 @@ def pickups(group=None, search=None, cursor=None, limit=PAGE_SIZE):
 	"""
 	require_office()
 
-	from nhk.api.office import WITH_PATIENT, _open_pickups, pickup_group
+	from nhk.api.office import ON_A_PICKUP_TAB, WITH_PATIENT, _open_pickups, pickup_group
 	from nhk.api.pickup import SLEEP_STUDY_PREFIX
 
 	group = group or PICKUP_TABS[0]
@@ -738,7 +739,7 @@ def pickups(group=None, search=None, cursor=None, limit=PAGE_SIZE):
 			select d2.name from `tabTechnician Visit Entry` d2
 			where d2.sales_order_id = so.name and d2.type = 'Delivery'
 			order by d2.creation desc limit 1)
-		where {where} and so.status in %(pickup_statuses)s""",
+		where {where} and so.status in %(pickup_statuses)s and {ON_A_PICKUP_TAB}""",
 		{**values, "pickup_statuses": PICKUP_ORDER_STATUSES}, as_dict=True,
 	)
 	open_pickups = _open_pickups([o.sales_order_id for o in orders])

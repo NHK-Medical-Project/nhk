@@ -99,6 +99,29 @@ def test_the_app_ships_the_operations_workspace_with_its_two_blocks(cleanup):
 	assert workspace["public"] == 1 and not workspace["is_hidden"]
 
 
+def test_the_technician_planner_shortcut_comes_first_under_the_heading(cleanup):
+	"""V3 ticket 40 (the owner, 19 Dec: "it is important, we don't want it at the bottom"): the Technician Planner
+	shortcut is the first thing under the Operations heading, above the counters, wide enough to read on a laptop.
+	Draft Orders and NHK Technician stay under Also. A migrate installs it so."""
+	def blocks(content):
+		return [(b["type"], b["data"].get("shortcut_name") or b["data"].get("custom_block_name")
+			or re.sub(r"<[^>]+>", "", b["data"].get("text", ""))) for b in json.loads(content)]
+
+	shipped = _shipped("Workspace")[WORKSPACE]
+	assert blocks(shipped["content"]) == [
+		("header", "Operations"), ("shortcut", "Technician Planner"),
+		("custom_block", "Operations Orders"), ("custom_block", "Operations Tasks"),
+		("header", "Also"), ("shortcut", "Draft Orders"), ("shortcut", "NHK Technician"),
+	], blocks(shipped["content"])
+	planner = json.loads(shipped["content"])[1]
+	assert planner["data"]["col"] >= 4, planner
+	assert [s["label"] for s in sorted(shipped["shortcuts"], key=lambda s: s["idx"])] == [
+		"Technician Planner", "Draft Orders", "NHK Technician"], shipped["shortcuts"]
+
+	installed = frappe.get_doc("Workspace", WORKSPACE)
+	assert blocks(installed.content) == blocks(shipped["content"]), "run bench migrate"
+
+
 def test_the_blocks_call_whitelisted_server_functions_that_exist(cleanup):
 	blocks = _shipped("Custom HTML Block")
 	called = set()
