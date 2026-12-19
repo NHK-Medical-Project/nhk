@@ -6,7 +6,6 @@
 .nhk-tp-muted { color: var(--text-muted); font-size: var(--text-xs); }
 .nhk-tp-row { display: flex; justify-content: space-between; gap: 8px; padding: 4px 0; border-bottom: 1px dashed var(--border-color); font-size: var(--text-sm); }
 .nhk-tp-row:last-child { border-bottom: none; }
-.nhk-tp-row .nhk-tp-km { white-space: nowrap; font-variant-numeric: tabular-nums; }
 .nhk-tp-leg { color: var(--text-muted); font-size: var(--text-xs); padding: 0 0 0 18px; }
 .nhk-tp-stop { cursor: pointer; }
 .nhk-tp-stop .nhk-tp-x { cursor: pointer; color: var(--text-muted); }
@@ -15,7 +14,6 @@
 .nhk-tp-dot.muted { opacity: 0.35; }
 .nhk-tp-dot.approx { border: 1px dashed #111; }
 .nhk-tp-legend { background: rgba(255, 255, 255, 0.92); padding: 6px 10px; border-radius: 6px; font-size: 12px; line-height: 1.7; color: #222; box-shadow: 0 1px 4px rgba(0, 0, 0, 0.2); }
-.nhk-tp-tech div { background: #111827; color: #fff; border: 2px solid #fff; border-radius: 4px; font-size: 10px; font-weight: 700; width: 26px; height: 20px; line-height: 16px; text-align: center; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.5); }
 .nhk-tp-office div { background: #7c3aed; color: #fff; border: 2px solid #fff; border-radius: 50%; font-size: 9px; font-weight: 700; width: 30px; height: 30px; line-height: 26px; text-align: center; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.5); }
 .nhk-tp-popup { font-size: 12px; line-height: 1.5; min-width: 220px; }
 .nhk-tp-popup b { font-size: 13px; }

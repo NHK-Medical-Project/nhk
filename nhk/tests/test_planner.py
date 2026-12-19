@@ -114,18 +114,22 @@ def _approved_rental(cleanup):
 def _ready_for_pickup(cleanup, category="Order"):
 	"""A real rental with a Referrer and no open pickup, set Ready for Pickup for the test and delivered at
 	`category`. Not `test_pickup._order`: the order it picks has no Referrer, which a save now needs (known
-	issue 53)."""
+	issue 53). With `category` None, one that has no Delivery visit at all, and none is made."""
 	from test_pickup import _delivery
 
-	so = frappe.db.sql("""select so.name from `tabSales Order` so where so.order_type = 'Rental' and so.docstatus = 1
+	no_first = """and not exists(select 1 from `tabTechnician Visit Entry` d
+			where d.sales_order_id = so.name and d.type = 'Delivery')""" if category is None else ""
+	so = frappe.db.sql(f"""select so.name from `tabSales Order` so where so.order_type = 'Rental' and so.docstatus = 1
 		and ifnull(so.custom_referrer, '') != '' and not exists(select 1 from `tabTechnician Visit Entry` v
-			where v.sales_order_id = so.name and v.status = 'Assigned')
+			where v.sales_order_id = so.name and v.status = 'Assigned') {no_first}
 		order by so.modified desc limit 1""")[0][0]
 	_order_fields(cleanup, so)
+	cleanup.restore("Sales Order", so, "end_date")
 	frappe.db.set_value("Sales Order", so, "status", "Ready for Pickup", update_modified=False)
 	for item in frappe.get_all("Sales Order Item", filters={"parent": so}, pluck="name"):
 		frappe.db.set_value("Sales Order Item", item, "child_status", "Active", update_modified=False)
-	_delivery(cleanup, so, category=category)
+	if category is not None:
+		_delivery(cleanup, so, category=category)
 	return so
 
 
@@ -477,29 +481,22 @@ def _check_in(cleanup, technician, lat, lng, minutes_ago=5):
 	return doc.name
 
 
-def test_technicians_show_their_last_known_position(cleanup):
+def test_technicians_are_sent_without_any_position_or_last_seen_time(cleanup):
+	"""Owner, 19 Dec: no technician on the map. `jobs` names them for the assign dialog, nothing more (V3 ticket 43)."""
 	from nhk.api import planner
 
-	_check_in(cleanup, ASSIGNEE, 12.90, 77.60, minutes_ago=60)
 	_check_in(cleanup, ASSIGNEE, 12.95, 77.65, minutes_ago=2)
 	rows = _as(office_only(), planner.jobs, **WIDE)["technicians"]
 	row = next(r for r in rows if r["technician_id"] == ASSIGNEE)
-	assert (row["lat"], row["lng"]) == (12.95, 77.65) and row["at"] and row["technician_name"], row
+	assert set(row) == {"technician_id", "technician_name", "mobile_number"}, row
+	assert row["technician_name"], row
 
 
-def test_nearest_technicians_are_sorted_by_straight_line_km(cleanup):
+def test_there_is_no_nearest_technician_by_position_any_more(cleanup):
+	"""The selected pin's "nearest technicians" was measured from where each was last seen (V3 ticket 43)."""
 	from nhk.api import planner
-	from nhk.api.distance import straight_line_km
 
-	_check_in(cleanup, ASSIGNEE, 12.95, 77.65)
-	_check_in(cleanup, OTHER, 13.20, 77.70)
-	rows = _as(office_only(), planner.nearest_technicians, 12.96, 77.66)
-	placed = [r for r in rows if r["km"] is not None]
-	assert [r["km"] for r in placed] == sorted(r["km"] for r in placed)
-	ours = {r["technician_id"]: r["km"] for r in rows if r["technician_id"] in (ASSIGNEE, OTHER)}
-	assert ours[ASSIGNEE] == round(straight_line_km((12.96, 77.66), (12.95, 77.65)), 1), ours
-	assert ours[ASSIGNEE] < ours[OTHER]
-	assert all(r["km"] is None for r in rows[len(placed):]), "technicians with no position go last"
+	assert not hasattr(planner, "nearest_technicians")
 
 
 def test_the_trip_gives_km_between_consecutive_pins_and_the_total(cleanup):
@@ -613,8 +610,7 @@ def test_a_job_no_longer_waiting_is_refused_and_the_others_still_go(cleanup):
 def test_only_the_office_uses_the_planner(cleanup):
 	from nhk.api import planner
 
-	for fn, args in ((planner.jobs, ()), (planner.nearest_technicians, (12.9, 77.6)),
-					 (planner.assign, ("[]", ASSIGNEE)), (planner.locate_missing, ()),
+	for fn, args in ((planner.jobs, ()), (planner.assign, ("[]", ASSIGNEE)), (planner.locate_missing, ()),
 					 (planner.trip, ("[]",))):
 		try:
 			_as(technician_only(), fn, *args)
@@ -639,13 +635,26 @@ def test_the_app_ships_the_page_and_a_shortcut_on_the_operations_workspace(clean
 def test_the_page_calls_whitelisted_functions_and_never_says_delivery(cleanup):
 	script = open(os.path.join(APP, "nhk", "page", "technician_planner", "technician_planner.js")).read()
 	called = set(re.findall(r"""["'](nhk\.api\.[\w.]+)["']""", script))
-	assert {"nhk.api.planner.jobs", "nhk.api.planner.nearest_technicians", "nhk.api.planner.trip",
+	assert {"nhk.api.planner.jobs", "nhk.api.planner.trip",
 			"nhk.api.planner.assign", "nhk.api.planner.locate_missing", "nhk.api.planner.locate_status"} <= called
 	for path in called:
 		assert frappe.get_attr(path) in frappe.whitelisted, path
 	shown = re.findall(r"""__\(\s*["'`]([^"'`]*)""", script)
 	assert not [s for s in shown if "deliver" in s.lower()], shown
 	assert "tile.openstreetmap.org" in script and "OpenStreetMap" in script
+
+
+def test_the_page_draws_no_technician_and_no_rental_due_back(cleanup):
+	"""Owner, 19 Dec (V3 ticket 43): no black boxes with a technician's initials and "last seen", and pickups only
+	for orders Ready for Pickup. The office marker and the patients' pins stay."""
+	folder = os.path.join(APP, "nhk", "page", "technician_planner")
+	script = open(os.path.join(folder, "technician_planner.js")).read()
+	style = open(os.path.join(folder, "technician_planner.css")).read()
+	for gone in ("nhk-tp-tech", "last seen", "this.technicians", "nearest", "on_duty", "due_back", "due back",
+				 "pickup_reason", "pickup_remark"):
+		assert gone not in script.lower(), gone
+	assert "nhk-tp-tech" not in style
+	assert "nhk-tp-office" in script and "nhk-tp-office" in style and "circleMarker" in script
 
 
 def test_a_migrate_installs_the_page_and_the_cache(cleanup):
@@ -800,7 +809,7 @@ def test_coordinates_are_read_from_every_shape_of_maps_url(cleanup):
 
 
 # --------------------------------------------------------------------------
-# owner, 18 Dec: drafts to plan, rentals due back, the date each job goes by
+# owner, 18 Dec: drafts to plan, the date each job goes by; 19 Dec: pickups only Ready for Pickup
 # --------------------------------------------------------------------------
 
 def _a_draft(cleanup):
@@ -879,15 +888,13 @@ def test_an_assigned_visit_goes_by_its_scheduled_date(cleanup):
 	assert (job["date"], job["date_label"]) == ("2026-12-21", "Scheduled"), job
 
 
-def _due_back(cleanup, days=2, without_first_visit=False):
-	"""A real Active rental with a Referrer and no open pickup, due back in `days` days. Never a V3 TEST order
-	(the desk check's seed), and with `without_first_visit` one that has no Delivery visit at all."""
-	no_first = """and not exists(select 1 from `tabTechnician Visit Entry` d
-			where d.sales_order_id = so.name and d.type = 'Delivery')""" if without_first_visit else ""
-	so = frappe.db.sql(f"""select so.name from `tabSales Order` so where so.order_type = 'Rental' and so.docstatus = 1
+def _active_rental_ending(cleanup, days=2):
+	"""A real Active rental with a Referrer and no open visit, its end date `days` days ahead. Never a V3 TEST order
+	(the desk check's seed)."""
+	so = frappe.db.sql("""select so.name from `tabSales Order` so where so.order_type = 'Rental' and so.docstatus = 1
 		and ifnull(so.custom_referrer, '') != '' and so.customer_name not like 'V3 TEST%%'
 		and not exists(select 1 from `tabTechnician Visit Entry` v
-			where v.sales_order_id = so.name and v.status = 'Assigned') {no_first}
+			where v.sales_order_id = so.name and v.status = 'Assigned')
 		order by so.modified desc limit 1""")[0][0]
 	_order_fields(cleanup, so)
 	cleanup.restore("Sales Order", so, "end_date")
@@ -898,45 +905,39 @@ def _due_back(cleanup, days=2, without_first_visit=False):
 	return so
 
 
-def test_an_active_rental_due_back_in_the_window_is_a_waiting_pickup(cleanup):
-	so = _due_back(cleanup, days=2)
-	due = str(add_days(today(), 2))
-	job = _job("pickup:" + so, date_from=today(), date_to=str(add_days(today(), 7)))
-	assert job, "the rental due back is not on the map"
-	assert (job["kind"], job["state"], job["assign_by"], job["assignable"]) == ("Pickup", "waiting", "due_back", True), job
-	assert (job["date"], job["date_label"]) == (due, "Due back"), job
-	assert job["stage"].startswith("Due back"), job
-	assert not _job("pickup:" + so, date_from=str(add_days(today(), 5)), date_to=str(add_days(today(), 9)))
+def test_an_active_rental_ending_is_not_a_pickup_on_the_map(cleanup):
+	"""Owner, 19 Dec (V3 ticket 43): pickups are only the orders marked Ready for Pickup."""
+	so = _active_rental_ending(cleanup, days=2)
+	assert not [j for j in _jobs(date_from=today(), date_to=str(add_days(today(), 7))) if j["sales_order"] == so], so
+	assert not [j for j in _jobs() if j["assign_by"] == "due_back" or j["stage"].startswith("Due back")
+				or j["date_label"] == "Due back"]
 
 
-def test_a_rental_due_back_with_its_pickup_out_is_not_waiting(cleanup):
-	so = _due_back(cleanup, days=1)
-	_visit(cleanup, response="Pending", type_="Pickup", sales_order=so)
-	assert not _job("pickup:" + so)
-
-
-def test_assigning_a_rental_due_back_readies_it_for_pickup_then_assigns_it_as_the_desk_does(cleanup):
-	from test_pickup import _delivery
-
-	so = _due_back(cleanup, days=2)
-	_delivery(cleanup, so, category="Order")
+def test_an_active_rental_cannot_be_given_out_as_a_pickup_from_the_map(cleanup):
+	so = _active_rental_ending(cleanup, days=2)
 	since = frappe.utils.now_datetime()
 	try:
-		results = _assign(["pickup:" + so], pickup_date=str(add_days(today(), 2)) + " 09:00:00", slot="Morning",
-						  pickup_reason="Patient recovered", pickup_remark="V3 TEST due back")
+		results = _assign(["pickup:" + so], pickup_date=str(add_days(today(), 2)) + " 09:00:00", slot="Morning")
 	finally:
-		visits = _forget_what_assigning_made(cleanup, so, since)
-	assert results[0]["ok"], results
-	assert frappe.db.get_value("Sales Order", so, ["status", "pickup_reason"]) == ("Ready for Pickup", "Patient recovered")
-	visit = frappe.get_doc("Technician Visit Entry", visits[0])
-	assert (visit.type, visit.technician_id, visit.technician_category) == ("Pickup", ASSIGNEE, "Order"), visit.as_dict()
-
-
-def test_a_rental_due_back_needs_a_pickup_reason_from_the_list(cleanup):
-	so = _due_back(cleanup, days=2)
-	results = _assign(["pickup:" + so], pickup_date=str(add_days(today(), 2)) + " 09:00:00", slot="Morning")
-	assert not results[0]["ok"] and "reason" in results[0]["message"].lower(), results
+		_forget_what_assigning_made(cleanup, so, since)
+	assert not results[0]["ok"] and "no longer waiting" in results[0]["message"], results
 	assert frappe.db.get_value("Sales Order", so, "status") == "Active"
+	assert not frappe.db.exists("Technician Visit Entry", {"sales_order_id": so, "creation": (">=", since)})
+
+
+def test_a_ready_for_pickup_order_by_its_end_date_never_says_due_back(cleanup):
+	so = _ready_for_pickup(cleanup)
+	frappe.db.set_value("Sales Order", so, {"pickup_date": None, "end_date": add_days(today(), 3)}, update_modified=False)
+	job = _job("pickup:" + so)
+	assert (job["date"], job["date_label"]) == (str(add_days(today(), 3)), "End date"), job
+	assert job["stage"] == "Waiting for a technician", job
+
+
+def test_the_page_gets_no_pickup_reasons(cleanup):
+	"""They were for readying a rental due back; an order Ready for Pickup already has its reason."""
+	from nhk.api import planner
+
+	assert "pickup_reasons" not in _as(office_only(), planner.jobs, **WIDE)
 
 
 def test_a_submitted_order_is_named_by_its_customer_a_draft_by_the_form_answer(cleanup):
@@ -950,29 +951,28 @@ def test_a_submitted_order_is_named_by_its_customer_a_draft_by_the_form_answer(c
 	assert _job("draft:" + draft)["patient_name"] == "V3 TEST Form Answer"
 
 
-def test_a_sleep_study_rental_due_back_keeps_the_remark_the_office_typed(cleanup):
-	from test_pickup import _delivery
-
-	so = _due_back(cleanup, days=2)
-	_delivery(cleanup, so, category="Sleep Study Level 2")
+def test_a_ready_for_pickup_order_keeps_the_reason_and_remark_it_was_readied_with(cleanup):
+	"""The map passes no reason or remark: `assign_pickup_for_order` keeps the order's, as the desk does."""
+	so = _ready_for_pickup(cleanup, category="Order")
+	frappe.db.set_value("Sales Order", so, {"pickup_reason": "Patient recovered", "pickup_remark": "V3 TEST readied"},
+						update_modified=False)
 	since = frappe.utils.now_datetime()
 	try:
-		results = _assign(["pickup:" + so], pickup_date=str(add_days(today(), 2)) + " 09:00:00", slot="Morning",
-						  pickup_reason="Patient recovered", pickup_remark="V3 TEST collect from the neighbour")
+		results = _assign(["pickup:" + so], pickup_date=str(add_days(today(), 2)) + " 09:00:00", slot="Morning")
 	finally:
 		_forget_what_assigning_made(cleanup, so, since)
 	assert results[0]["ok"], results
-	assert frappe.db.get_value("Sales Order", so, "pickup_remark") == "V3 TEST collect from the neighbour"
+	assert frappe.db.get_value("Sales Order", so, ["pickup_reason", "pickup_remark"]) == (
+		"Patient recovered", "V3 TEST readied")
 
 
-def test_a_rental_due_back_with_no_first_visit_asks_for_the_pickup_category_in_planner_words(cleanup):
-	so = _due_back(cleanup, days=2, without_first_visit=True)
+def test_a_ready_for_pickup_order_with_no_first_visit_asks_for_the_pickup_category_in_planner_words(cleanup):
+	so = _ready_for_pickup(cleanup, category=None)
 	since = frappe.utils.now_datetime()
 	try:
-		results = _assign(["pickup:" + so], pickup_date=str(add_days(today(), 2)) + " 09:00:00", slot="Morning",
-						  pickup_reason="Patient recovered")
+		results = _assign(["pickup:" + so], pickup_date=str(add_days(today(), 2)) + " 09:00:00", slot="Morning")
 	finally:
 		_forget_what_assigning_made(cleanup, so, since)
 	assert not results[0]["ok"] and "pickup category" in results[0]["message"].lower(), results
 	assert "deliver" not in results[0]["message"].lower(), results
-	assert frappe.db.get_value("Sales Order", so, "status") == "Active"
+	assert frappe.db.get_value("Sales Order", so, "status") == "Ready for Pickup"

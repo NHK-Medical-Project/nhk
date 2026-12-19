@@ -30,7 +30,6 @@ nhk.TechnicianPlanner = class TechnicianPlanner {
 	constructor(page) {
 		this.page = page;
 		this.jobs = [];
-		this.technicians = [];
 		this.selected = []; // job ids, in trip order
 		this.markers = {};
 		this.select_mode = false;
@@ -144,7 +143,7 @@ nhk.TechnicianPlanner = class TechnicianPlanner {
 		L.tileLayer(C.TILES, { maxZoom: 19, attribution: C.ATTRIBUTION }).addTo(this.map);
 		L.control.scale({ imperial: false }).addTo(this.map);
 		this.pins = L.layerGroup().addTo(this.map);
-		this.people = L.layerGroup().addTo(this.map);
+		this.office_layer = L.layerGroup().addTo(this.map);
 		this.line = L.layerGroup().addTo(this.map);
 		this.add_legend();
 		this.guard_text_selection();
@@ -161,7 +160,6 @@ nhk.TechnicianPlanner = class TechnicianPlanner {
 					.join("<br>") +
 				`<br><span class="nhk-tp-dot muted" style="background:#555"></span>${__("Already with a technician")}` +
 				`<br><span class="nhk-tp-dot approx" style="background:#ddd"></span>${__("Approximate place")}` +
-				`<br><b style="background:#111827;color:#fff;padding:0 4px;border-radius:3px">AB</b> ${__("Technician, last seen")}` +
 				`<br><b style="background:#7c3aed;color:#fff;padding:0 4px;border-radius:9px">NHK</b> ${__("Office")}` +
 				`<br><span class="text-muted">${__("Shift-click or Select pins to plan a trip")}</span>`;
 			return div;
@@ -183,9 +181,7 @@ nhk.TechnicianPlanner = class TechnicianPlanner {
 				const data = r.message;
 				this.jobs = data.jobs;
 				this.by_id = Object.fromEntries(this.jobs.map((j) => [j.id, j]));
-				this.technicians = data.technicians;
 				this.office = data.office;
-				this.pickup_reasons = data.pickup_reasons || [];
 				this.selected = this.selected.filter((id) => this.by_id[id] && this.by_id[id].lat != null);
 				this.draw();
 				this.show_locate(data.locate);
@@ -196,7 +192,7 @@ nhk.TechnicianPlanner = class TechnicianPlanner {
 	draw() {
 		const C = nhk.TechnicianPlanner;
 		this.pins.clearLayers();
-		this.people.clearLayers();
+		this.office_layer.clearLayers();
 		this.markers = {};
 		const seen = {};
 
@@ -218,25 +214,13 @@ nhk.TechnicianPlanner = class TechnicianPlanner {
 			this.markers[job.id] = marker;
 		}
 
-		for (const t of this.technicians) {
-			if (t.lat == null) continue;
-			const initials = (t.technician_name || t.technician_id)
-				.split(/\s+/).map((w) => w[0]).join("").slice(0, 3).toUpperCase();
-			L.marker([t.lat, t.lng], {
-				icon: L.divIcon({ className: "nhk-tp-tech", html: `<div>${frappe.utils.escape_html(initials)}</div>`, iconSize: [26, 20] }),
-				zIndexOffset: 500,
-			})
-				.bindTooltip(`${frappe.utils.escape_html(t.technician_name || t.technician_id)} · ${__("last seen")} ${this.when(t.at)}`)
-				.addTo(this.people);
-		}
-
 		if (this.office) {
 			L.marker([this.office.lat, this.office.lng], {
 				icon: L.divIcon({ className: "nhk-tp-office", html: "<div>NHK</div>", iconSize: [30, 30] }),
 				zIndexOffset: 1000,
 			})
 				.bindTooltip(__("NHK office"))
-				.addTo(this.people);
+				.addTo(this.office_layer);
 		}
 
 		// Open on Bangalore around the office, not on the pins: one bad saved location would pull the view away.
@@ -309,10 +293,6 @@ nhk.TechnicianPlanner = class TechnicianPlanner {
 		}[precision] || precision;
 	}
 
-	when(at) {
-		return at ? frappe.datetime.prettyDate(at) : __("never");
-	}
-
 	// ---- clicking pins ---------------------------------------------------------
 
 	on_pin_click(job, e) {
@@ -340,18 +320,7 @@ nhk.TechnicianPlanner = class TechnicianPlanner {
 		$card.html(`<h6>${esc(job.patient_name || job.sales_order)}</h6>
 			<div class="nhk-tp-muted">${esc(__(job.kind))} · ${esc(job.stage)}${job.approximate ? " · " + __("approximate") : ""}</div>
 			<div style="margin:6px 0"><button class="btn btn-xs btn-default" data-action="toggle" data-id="${esc(job.id)}">
-				${picked ? __("Remove from trip") : __("Add to trip")}</button></div>
-			<div class="nhk-tp-muted">${__("Nearest technicians (straight line from where each was last seen)")}</div>
-			<div class="nhk-tp-nearest">${__("Loading...")}</div>`);
-		frappe.call({ method: "nhk.api.planner.nearest_technicians", args: { lat: job.lat, lng: job.lng } }).then((r) => {
-			const rows = r.message.slice(0, 8);
-			$card.find(".nhk-tp-nearest").html(rows.map((t) => `
-				<div class="nhk-tp-row"><span>${esc(t.technician_name || t.technician_id)}
-					${t.on_duty ? `<span class="indicator-pill green" style="margin-left:4px">${__("On duty")}</span>` : ""}
-					<div class="nhk-tp-muted">${__("last seen")} ${this.when(t.at)}</div></span>
-				<span class="nhk-tp-km">${t.km == null ? __("no position") : t.km + " km"}</span></div>`).join(""));
-			this.nearest_for = { job: job.id, rows: r.message };
-		});
+				${picked ? __("Remove from trip") : __("Add to trip")}</button></div>`);
 	}
 
 	bind_side_panel() {
@@ -502,17 +471,12 @@ nhk.TechnicianPlanner = class TechnicianPlanner {
 		const movable = stops.filter((j) => j.assignable);
 		const blocked = stops.filter((j) => !j.assignable);
 		const needs_category = movable.some((j) => ["first_technician", "delivery"].includes(j.assign_by));
-		const pickups = movable.some((j) => ["pickup", "due_back"].includes(j.assign_by));
-		const due_back = movable.some((j) => j.assign_by === "due_back");
+		const pickups = movable.some((j) => j.assign_by === "pickup");
 		if (!movable.length) {
 			frappe.msgprint(blocked.map((j) => `${esc(j.patient_name || j.sales_order)}: ${esc(this.skip_reason(j))}`).join("<br>"));
 			return;
 		}
 		const moving = movable.filter((j) => j.state === "assigned");
-		const nearest = this.nearest_for && this.nearest_for.job === stops[0].id
-			// The nearest technician on duty, else the nearest with a known position.
-			? this.nearest_for.rows.find((t) => t.km != null && t.on_duty) || this.nearest_for.rows.find((t) => t.km != null)
-			: null;
 
 		const list = stops.map((j, i) => `<div>${i + 1}. ${esc(j.patient_name || j.sales_order)} · ${esc(__(j.kind))}
 			· <span class="text-muted">${esc(j.stage)}</span>${j.assignable ? "" : ` · <b>${esc(this.skip_reason(j))}</b>`}</div>`).join("");
@@ -522,9 +486,7 @@ nhk.TechnicianPlanner = class TechnicianPlanner {
 			fields: [
 				{ fieldtype: "HTML", fieldname: "jobs", options: `<div class="small" style="margin-bottom:8px">${list}</div>` +
 					(moving.length ? `<div class="small text-warning">${__("{0} already with a technician will be moved, as Reassign does.", [moving.length])}</div>` : "") },
-				{ fieldtype: "Link", fieldname: "technician_id", label: __("Technician"), options: "Technician Details", reqd: 1,
-					default: nearest ? nearest.technician_id : null,
-					description: nearest ? __("Nearest to the first stop: {0} ({1} km)", [esc(nearest.technician_name), nearest.km]) : "" },
+				{ fieldtype: "Link", fieldname: "technician_id", label: __("Technician"), options: "Technician Details", reqd: 1 },
 				{ fieldtype: "Link", fieldname: "technician_category", label: __("Technician Category"), options: "Technician Category",
 					reqd: needs_category ? 1 : 0, hidden: needs_category ? 0 : 1,
 					description: __("For new orders: it sets what the technician is paid.") },
@@ -535,12 +497,6 @@ nhk.TechnicianPlanner = class TechnicianPlanner {
 					default: frappe.datetime.add_days(frappe.datetime.get_today(), 1) + " 09:00:00" },
 				{ fieldtype: "Select", fieldname: "slot", label: __("Slot"), options: ["Morning", "Afternoon", "Evening"].join("\n"),
 					default: "Morning", reqd: pickups ? 1 : 0 },
-				// A rental due back is readied for pickup first, as the desk's Ready for Pickup step asks.
-				{ fieldtype: "Select", fieldname: "pickup_reason", label: __("Pickup Reason"), hidden: due_back ? 0 : 1,
-					options: this.pickup_reasons.join("\n"), default: "Other Reason", reqd: due_back ? 1 : 0,
-					description: __("For rentals due back: the order is made Ready for Pickup first, as on the desk.") },
-				{ fieldtype: "Small Text", fieldname: "pickup_remark", label: __("Pickup Remark"), hidden: due_back ? 0 : 1,
-					default: __("Rental due back") },
 			],
 			primary_action_label: __("Assign"),
 			primary_action: (values) => {
