@@ -42,9 +42,10 @@ def _shipped(doctype):
 
 
 def _counters(user):
+	"""Every counter, counted now: the tests change orders, so they never read a cached count."""
 	from nhk.api import operations_desk
 
-	return {c["key"]: c for c in _as(user, operations_desk.counters)}
+	return {c["key"]: c for c in _as(user, operations_desk.counters, refresh=1)}
 
 
 def _report_rows(user, **filters):
@@ -306,7 +307,7 @@ def test_an_unknown_stage_is_refused(cleanup):
 def _dated_counters(user, **dates):
 	from nhk.api import operations_desk
 
-	return {c["key"]: c for c in _as(user, operations_desk.counters, **dates)}
+	return {c["key"]: c for c in _as(user, operations_desk.counters, refresh=1, **dates)}
 
 
 def _dated_stages_of(user, name, from_date=None, to_date=None):
@@ -513,6 +514,156 @@ def test_the_block_offers_the_quick_ranges_and_remembers_the_choice(cleanup):
 	assert ranges == [("", "All dates"), *operations_desk.RANGES, ("custom", "Custom")], ranges
 	assert "nhk.api.operations_desk.date_range" in block["script"]
 	assert "localStorage" in block["script"]
+
+
+# --------------------------------------------------------------------------
+# loading fast (V3 ticket 39)
+# --------------------------------------------------------------------------
+
+#: Ticket 21's Sleep Studies rule as it was, to prove the new one finds the same orders.
+_OLD_SLEEP_STUDY = """select so.name from `tabSales Order` so
+	where so.docstatus = 1 and so.status not in %(finished)s
+	and exists(select 1 from `tabSales Order Item` soi
+		left join `tabItem Group` ig on ig.name = soi.item_group
+		where soi.parenttype = 'Sales Order' and soi.parent = so.name
+			and (soi.item_code = %(sleep_study_item)s
+				or (ig.lft >= %(sleep_lft)s and ig.lft < %(sleep_rgt)s)))"""
+
+
+def _old_sleep_studies():
+	from nhk.api import operations_desk
+	from nhk.nhk.report.sales_person_doctor_monthly.sales_person_doctor_monthly import (
+		SLEEP_STUDY_GROUP,
+		SLEEP_STUDY_SERVICE_ITEM,
+	)
+
+	sleep = frappe.db.get_value("Item Group", SLEEP_STUDY_GROUP, ["lft", "rgt"], as_dict=True)
+	assert sleep, "this site has no Item Group %s" % SLEEP_STUDY_GROUP
+	return set(frappe.db.sql_list(_OLD_SLEEP_STUDY, {"finished": operations_desk.FINISHED,
+		"sleep_study_item": SLEEP_STUDY_SERVICE_ITEM, "sleep_lft": sleep.lft, "sleep_rgt": sleep.rgt}))
+
+
+def _sleep_studies(user):
+	from nhk.api import operations_desk
+
+	return {r["name"] for r in _as(user, operations_desk.orders, "sleep_studies")}
+
+
+def test_sleep_studies_are_the_same_orders_as_ticket_21s_rule(cleanup):
+	"""By the service item, by the sleep study item group, or neither; and every real order on this site."""
+	from nhk.nhk.report.sales_person_doctor_monthly.sales_person_doctor_monthly import (
+		SLEEP_STUDY_GROUP,
+		SLEEP_STUDY_SERVICE_ITEM,
+	)
+
+	ops = _operations(cleanup)
+	user = _sales_users(1)[0]
+	by_item, by_group, neither = (_submit(cleanup, user) for _ in range(3))
+	for name in (by_item, by_group, neither):
+		_submitted(cleanup, name, "Active", order_type="Rental", end_date=add_days(today(), 400))
+	rows = {name: frappe.get_all("Sales Order Item", filters={"parent": name}, pluck="name", limit=1)[0]
+		for name in (by_item, by_group, neither)}
+	frappe.db.set_value("Sales Order Item", rows[by_item], "item_code", SLEEP_STUDY_SERVICE_ITEM,
+		update_modified=False)
+	frappe.db.set_value("Sales Order Item", rows[by_group], "item_group", SLEEP_STUDY_GROUP,
+		update_modified=False)
+	frappe.db.set_value("Sales Order Item", rows[neither], "item_group", "No Such Item Group",
+		update_modified=False)
+
+	old, new = _old_sleep_studies(), _sleep_studies(ops)
+	assert {by_item, by_group} <= new and neither not in new, new & {by_item, by_group, neither}
+	assert new == old, (sorted(old - new), sorted(new - old))
+	assert _counters(ops)["sleep_studies"]["count"] == len(old)
+
+
+def test_the_sleep_study_groups_are_the_group_and_every_group_under_it(cleanup):
+	from frappe.utils.nestedset import get_descendants_of
+
+	from nhk.api import operations_desk
+	from nhk.nhk.report.sales_person_doctor_monthly.sales_person_doctor_monthly import SLEEP_STUDY_GROUP
+
+	under = {SLEEP_STUDY_GROUP, *get_descendants_of("Item Group", SLEEP_STUDY_GROUP)}
+	assert set(operations_desk.sleep_study_groups()) == under
+
+
+def test_sleep_studies_gather_the_order_lines_once_not_per_order(cleanup):
+	"""MariaDB's plan for the Sleep Studies count: the sleep study lines are gathered once, not looked up
+	order by order through the lines' `parent` index (about 7 times the pages with every date)."""
+	from nhk.api import operations_desk
+
+	where, values = operations_desk._scope(operations_desk._stage("sleep_studies"), operations_desk._values(),
+		operations_desk.order_dates())
+	plan = frappe.db.sql("explain select count(*) from `tabSales Order` so where " + where, values,
+		as_dict=True)
+	lines = [p for p in plan if p["table"] == "soi"]
+	assert lines, plan
+	for line in lines:
+		assert line["key"] != "parent", plan
+		assert line["select_type"] not in ("PRIMARY", "DEPENDENT SUBQUERY"), plan
+
+
+def test_one_counter_can_be_asked_alone(cleanup):
+	from nhk.api import operations_desk
+
+	ops = _operations(cleanup)
+	every = _counters(ops)
+	for key in STAGE_KEYS:
+		alone = _as(ops, operations_desk.counters, stage=key, refresh=1)
+		assert alone == [every[key]], (key, alone)
+	try:
+		_as(ops, operations_desk.counters, stage="everything")
+	except frappe.ValidationError as exc:
+		assert "everything" in str(exc), exc
+	else:
+		raise AssertionError("an unknown stage was counted")
+
+
+def test_the_cards_come_with_the_dates_before_any_count(cleanup):
+	"""`date_range` names the cards (label, hint, link), so the block shows them while the counts load."""
+	from nhk.api import operations_desk
+
+	ops = _operations(cleanup)
+	for asked in ({}, {"date_range": "this_week"}, {"from_date": add_days(today(), -45), "to_date": today()}):
+		cards = _as(ops, operations_desk.date_range, **asked)["stages"]
+		counters = _dated_counters(ops, **asked)
+		assert [c["key"] for c in cards] == STAGE_KEYS
+		for card in cards:
+			assert "count" not in card, card
+			assert card == {k: v for k, v in counters[card["key"]].items() if k != "count"}, (card, asked)
+
+
+def test_counts_are_kept_for_60_seconds_and_refresh_counts_again(cleanup):
+	from nhk.api import operations_desk
+
+	assert operations_desk.CACHE_SECONDS == 60
+	ops = _operations(cleanup)
+	day = add_days(today(), -2)
+	counted = _counters(ops)["draft"]["count"]
+	dated = _dated_counters(ops, from_date=day, to_date=day)["draft"]["count"]
+	name = _submit(cleanup, _sales_users(1)[0])
+	frappe.db.set_value("Sales Order", name, "transaction_date", day, update_modified=False)
+
+	# Kept, by stage and by dates: the new draft is not counted yet.
+	assert _as(ops, operations_desk.counters, stage="draft")[0]["count"] == counted
+	assert _as(ops, operations_desk.counters, stage="draft", from_date=day, to_date=day)[0]["count"] == dated
+	assert _as(ops, operations_desk.counters, stage="draft", date_range="custom", from_date=day,
+		to_date=day)[0]["count"] == dated
+	# Refresh counts again, and keeps the new count.
+	assert _as(ops, operations_desk.counters, stage="draft", refresh=1)[0]["count"] == counted + 1
+	assert _as(ops, operations_desk.counters, stage="draft")[0]["count"] == counted + 1
+	assert _as(ops, operations_desk.counters, from_date=day, to_date=day, refresh=1)[0]["count"] == dated + 1
+
+	key = operations_desk._cache_key(operations_desk._stage("draft"), operations_desk.order_dates())
+	ttl = frappe.cache.ttl(frappe.cache.make_key(key))
+	assert 0 < ttl <= 60, ttl
+
+
+def test_the_block_shows_the_cards_first_and_counts_each_on_its_own(cleanup):
+	block = _shipped("Custom HTML Block")["Operations Orders"]["script"]
+	# One call per counter, each filling its own card; Refresh asks for fresh counts.
+	assert "nhk.api.operations_desk.counters" in block and "args: { ...args, stage, refresh" in block, block
+	assert "refresh" in block
+	assert ".stages" in block
 
 
 # --------------------------------------------------------------------------

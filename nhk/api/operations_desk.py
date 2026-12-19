@@ -16,6 +16,7 @@ range instead of its last 30 days; Pickups due stays "due back this month or ove
 """
 
 import datetime
+import functools
 import re
 from collections import namedtuple
 from urllib.parse import quote
@@ -24,6 +25,7 @@ import frappe
 from frappe import _
 from frappe.utils import (
 	add_days,
+	cint,
 	cstr,
 	get_first_day_of_week,
 	get_last_day_of_week,
@@ -77,11 +79,17 @@ _NO_TECHNICIAN = f"""({ops.FIRST_TECHNICIAN_DUE} or (so.order_type = 'Rental'
 NO_TECHNICIAN_DAYS = 30
 
 #: A sleep study by its items, as the revenue report counts one (`order_kinds`): an item in the sleep study
-#: item group or under it, or the sleep study service item.
-_SLEEP_STUDY = """exists(select 1 from `tabSales Order Item` soi
-	left join `tabItem Group` ig on ig.name = soi.item_group
-	where soi.parenttype = 'Sales Order' and soi.parent = so.name
-		and (soi.item_code = %(sleep_study_item)s or (ig.lft >= %(sleep_lft)s and ig.lft < %(sleep_rgt)s)))"""
+#: item group or under it (`sleep_study_groups`), or the sleep study service item.
+#: Written so MariaDB gathers the sleep study orders' names once, before it reads the orders (V3 ticket
+#: 39): the lines with the service item through their item code index, the lines in the groups in one pass
+#: over the lines (a fifth of all lines are in the group, too many for an index to help). Asked per order
+#: instead, as an `exists` or a plain `in`, it read each open order's lines one by one: about 7 times the
+#: pages with every date, which live's small buffer pool must fetch from disk.
+_SLEEP_STUDY = """so.name in (select sleep.parent from (
+	select soi.parent from `tabSales Order Item` soi
+		where soi.parenttype = 'Sales Order' and soi.item_code = %(sleep_study_item)s
+	union select soi.parent from `tabSales Order Item` soi
+		where soi.parenttype = 'Sales Order' and soi.item_group in %(sleep_groups)s) sleep)"""
 
 #: One counter: its key, label and what it holds (translated when sent; `{0}` in a hint is NO_TECHNICIAN_DAYS), its `where` on `tabSales Order` so
 #: (a function when it needs today's date), and its report's sort. `undated` is a condition it adds only when no
@@ -223,9 +231,17 @@ def _date_where(dates):
 	return " and ".join(clauses), values
 
 
+def sleep_study_groups():
+	"""The sleep study item group and every group under it, by name; none when there is no such group."""
+	sleep = frappe.db.get_value("Item Group", SLEEP_STUDY_GROUP, ["lft", "rgt"], as_dict=True)
+	if not sleep:
+		return []
+	return frappe.db.sql_list("select name from `tabItem Group` where lft >= %s and lft < %s",
+		(sleep.lft, sleep.rgt))
+
+
 def _values():
 	"""The values every stage's `where` may name."""
-	sleep = frappe.db.get_value("Item Group", SLEEP_STUDY_GROUP, ["lft", "rgt"], as_dict=True) or {}
 	return {
 		"not_delivered": NOT_DELIVERED,
 		"active": ACTIVE,
@@ -233,9 +249,8 @@ def _values():
 		"no_technician_since": add_days(today(), 1 - NO_TECHNICIAN_DAYS),
 		"finished": FINISHED,
 		"sleep_study_item": SLEEP_STUDY_SERVICE_ITEM,
-		# No such group: no order is under it.
-		"sleep_lft": sleep.get("lft", 0),
-		"sleep_rgt": sleep.get("rgt", 0),
+		# No such group: `in (NULL)`, which no order line is in (an empty list is not SQL).
+		"sleep_groups": tuple(sleep_study_groups()) or (None,),
 	}
 
 
@@ -273,31 +288,61 @@ def route(key, dates=None):
 	return out
 
 
+def _card(stage, dates):
+	"""`stage`'s counter for order `dates` without its count: `key`, `label`, `hint` and the `route` it
+	opens."""
+	hint = stage.dated_hint if dates.key != ALL_DATES and stage.dated_hint else stage.hint
+	return {"key": stage.key, "label": _(stage.label), "hint": _(hint).format(NO_TECHNICIAN_DAYS),
+		"route": route(stage.key, dates)}
+
+
 @frappe.whitelist()
 def date_range(date_range=None, from_date=None, to_date=None):
-	"""The order-date range asked (see `order_dates`): its `date_range` key, `from_date`, `to_date` (`YYYY-MM-DD`
-	or None) and `label`, the range in words."""
+	"""The order-date range asked (see `order_dates`): its `date_range` key, `from_date`, `to_date`
+	(`YYYY-MM-DD` or None), `label`, the range in words, and `stages`, every counter's card for it without its
+	count (`_card`), in `STAGES`' order, for the block to show while the counts load (V3 ticket 39)."""
 	assert_operations()
 	dates = order_dates(date_range, from_date, to_date)
 	return {"date_range": dates.key, "from_date": dates.start and dates.start.isoformat(),
-		"to_date": dates.end and dates.end.isoformat(), "label": describe(dates)}
+		"to_date": dates.end and dates.end.isoformat(), "label": describe(dates),
+		"stages": [_card(stage, dates) for stage in STAGES]}
+
+
+#: How long a count is kept (V3 ticket 39, owner 19 Dec): the workspace opens without counting again, and
+#: Refresh counts again. So a counter may be up to this many seconds behind its report.
+CACHE_SECONDS = 60
+
+
+def _cache_key(stage, dates):
+	"""Where `stage`'s count for order `dates` is kept: by its first and last day, and today, which the
+	undated Billed, no Technician and Pickups due count from."""
+	return "nhk:operations_desk:count:%s:%s:%s:%s" % (stage.key, dates.start or "", dates.end or "", today())
+
+
+def _count(stage, values, dates, refresh=False):
+	"""How many orders `stage` holds within order `dates`: kept for CACHE_SECONDS, counted again when
+	`refresh`. `values` gives `_values()`, asked only when counting."""
+	key = _cache_key(stage, dates)
+	count = None if refresh else frappe.cache.get_value(key)
+	if count is None:
+		where, stage_values = _scope(stage, values(), dates)
+		count = frappe.db.sql(f"select count(*) from `tabSales Order` so where {where}", stage_values)[0][0]
+		frappe.cache.set_value(key, count, expires_in_sec=CACHE_SECONDS)
+	return count
 
 
 @frappe.whitelist()
-def counters(date_range=None, from_date=None, to_date=None):
-	"""Each stage in `STAGES`, in order: `key`, `label`, `hint`, `count` and the `route` its counter opens, for the
-	orders dated in the range asked (`order_dates`; every order when none is)."""
+def counters(date_range=None, from_date=None, to_date=None, stage=None, refresh=None):
+	"""Each stage in `STAGES`, in order, or only `stage` when given: its card (`_card`) with its `count`,
+	for the orders dated in the range asked (`order_dates`; every order when none is). A count is kept for
+	CACHE_SECONDS (`_count`); `refresh` counts again."""
 	assert_operations()
 	dates = order_dates(date_range, from_date, to_date)
-	values = _values()
-	out = []
-	for stage in STAGES:
-		where, stage_values = _scope(stage, values, dates)
-		count = frappe.db.sql(f"select count(*) from `tabSales Order` so where {where}", stage_values)[0][0]
-		hint = stage.dated_hint if dates.key != ALL_DATES and stage.dated_hint else stage.hint
-		out.append({"key": stage.key, "label": _(stage.label), "hint": _(hint).format(NO_TECHNICIAN_DAYS),
-			"count": count, "route": route(stage.key, dates)})
-	return out
+	stages = [_stage(cstr(stage))] if stage else STAGES
+	refresh = cint(refresh)
+	# Read once per call, and not at all when every count is kept.
+	values = functools.cache(_values)
+	return [{**_card(s, dates), "count": _count(s, values, dates, refresh)} for s in stages]
 
 
 #: The report's columns: the order, then the three Operations asked to see up front.
