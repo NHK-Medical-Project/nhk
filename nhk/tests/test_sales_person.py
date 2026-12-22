@@ -303,18 +303,19 @@ def test_orders_lists_each_stage_and_the_counts_match(cleanup):
 		(("draft", "Draft"), ("open", "Approved"), ("active", "Active"), ("completed", "Completed"))}
 
 	after = _as(mine, sales_person.home)
+	all_orders = _as(mine, sales_person.orders)
 	for stage in names:
 		assert _count(after, stage) == _count(before, stage) + 1, (stage, before, after)
 		rows, _ = _all_rows(mine, stage=stage)
 		assert names[stage] in [r.name for r in rows], stage
 		assert {r.stage for r in rows} == {stage}, stage
-		assert len(rows) == _count(after, stage), (stage, len(rows), after)
+		assert len(rows) == _count(all_orders, stage), (stage, len(rows), all_orders)
 		# Only the other stages' new orders stay out of this one.
 		assert not {n for s, n in names.items() if s != stage} & {r.name for r in rows}
 
 	everything, _ = _all_rows(mine)
 	assert {r.name for r in everything} >= set(names.values())
-	assert len(everything) == sum(s["count"] for s in after["stages"])
+	assert len(everything) == sum(s["count"] for s in all_orders["stages"])
 
 
 def test_orders_come_newest_first_and_page_by_keyset(cleanup):
@@ -446,7 +447,8 @@ def test_include_cancelled_adds_them_to_list_counts_and_search_and_only_the_call
 	assert [_count(home, s) for s in ("draft", "open", "active")] == [_count(before_with, s) for s in ("draft", "open", "active")]
 	rows, _ = _all_rows(mine, stage="completed", include_cancelled=1)
 	assert mine_cancelled in [r.name for r in rows]
-	assert len(rows) == _count(home, "completed")
+	orders_with = _as(mine, sales_person.orders, include_cancelled=1)
+	assert len(rows) == _count(orders_with, "completed")
 	assert [r.name for r in _all_rows(mine, search=mobile, include_cancelled=1)[0]] == [mine_cancelled]
 	assert [r.docstatus for r in _all_rows(mine, search=mobile, include_cancelled=1)[0]] == [2]
 	page = _as(mine, sales_person.orders, search=mobile, include_cancelled=1)
@@ -1401,6 +1403,177 @@ def test_a_new_order_can_take_another_doctor_than_the_one_it_copies(cleanup):
 		raise AssertionError("made an order with an unknown doctor")
 	assert _orders_of(customer) == before
 
+
+
+# --------------------------------------------------------------------------
+# PCC Home this-month counts & My Orders "Today's Order" filter (V3 ticket 45)
+# --------------------------------------------------------------------------
+
+def test_home_counts_only_this_month_matching_revenue_month(cleanup):
+	from frappe.utils import add_months, getdate, today
+	from nhk.api import sales_person
+
+	mine = _sales_users(1)[0]
+	now = getdate(today())
+	this_month = "%s-%02d" % (now.year, now.month)
+	prev = add_months(now.replace(day=1), -1)
+	prev_month = "%s-%02d" % (prev.year, prev.month)
+	prev_day = prev.replace(day=15)
+	next_day = add_months(now.replace(day=1), 1).replace(day=5)
+
+	before = _as(mine, sales_person.home)
+	before_prev = _as(mine, sales_person.home, month=prev_month)
+	assert before.get("month") == this_month, before
+
+	this_month_names = {}
+	prev_month_names = {}
+	for stage, status in (("draft", "Draft"), ("open", "Approved"), ("active", "Active"), ("completed", "Completed")):
+		name = _order_in(cleanup, mine, status)
+		frappe.db.set_value("Sales Order", name, "transaction_date", now, update_modified=False)
+		this_month_names[stage] = name
+
+		old = _order_in(cleanup, mine, status)
+		frappe.db.set_value("Sales Order", old, "transaction_date", prev_day, update_modified=False)
+		prev_month_names[stage] = old
+
+	future = _order_in(cleanup, mine, "Approved")
+	frappe.db.set_value("Sales Order", future, "transaction_date", next_day, update_modified=False)
+
+	after = _as(mine, sales_person.home)
+	assert after.get("month") == this_month, after
+	for stage in ("draft", "open", "active", "completed"):
+		assert _count(after, stage) == _count(before, stage) + 1, (stage, before, after)
+
+	after_prev = _as(mine, sales_person.home, month=prev_month)
+	assert after_prev.get("month") == prev_month, after_prev
+	for stage in ("draft", "open", "active", "completed"):
+		assert _count(after_prev, stage) == _count(before_prev, stage) + 1, (stage, before_prev, after_prev)
+
+	# My Orders without today_only still returns orders from every month.
+	all_names = {r.name for r in _all_rows(mine)[0]}
+	assert set(this_month_names.values()) <= all_names
+	assert set(prev_month_names.values()) <= all_names
+
+	try:
+		_as(mine, sales_person.home, month="2026-13")
+	except frappe.ValidationError:
+		return
+	raise AssertionError("an invalid month was accepted by home()")
+
+
+def test_orders_today_only_filters_rows_counts_and_pages_and_only_the_callers(cleanup):
+	from frappe.utils import add_days, add_months, getdate, today
+	from nhk.api import sales_person
+	from test_order_form import _mobile
+
+	mine, theirs = _sales_users(2)
+	day = getdate(today())
+	yesterday = add_days(day, -1)
+	prev_day = add_months(day.replace(day=1), -1).replace(day=10)
+	tag = "TodayFilter-" + uuid.uuid4().hex[:8]
+	mobile = _mobile()
+
+	today_draft = _order_in(cleanup, mine, "Draft", patient_name=tag + " Draft")
+	today_open = _order_in(cleanup, mine, "Approved", patient_name=tag + " Open", mobile=mobile)
+	today_active = _order_in(cleanup, mine, "Active", patient_name=tag + " Active")
+	today_cancelled = _order_in(cleanup, mine, "Cancelled", patient_name=tag + " Cancelled")
+	frappe.db.set_value("Sales Order", today_cancelled, "docstatus", 2, update_modified=False)
+	yesterday_open = _order_in(cleanup, mine, "Approved", patient_name=tag + " Yesterday")
+	prev_month_done = _order_in(cleanup, mine, "Completed", patient_name=tag + " PrevMonth")
+	theirs_today = _order_in(cleanup, theirs, "Approved", patient_name=tag + " Theirs")
+
+	for name in (today_draft, today_open, today_active, today_cancelled, theirs_today):
+		frappe.db.set_value("Sales Order", name, "transaction_date", day, update_modified=False)
+	frappe.db.set_value("Sales Order", yesterday_open, "transaction_date", yesterday, update_modified=False)
+	frappe.db.set_value("Sales Order", prev_month_done, "transaction_date", prev_day, update_modified=False)
+
+	# Default / off: includes yesterday and previous month.
+	for flag in (0, "false"):
+		rows, _ = _all_rows(mine, search=tag, today_only=flag)
+		assert {r.name for r in rows} == {today_draft, today_open, today_active, yesterday_open, prev_month_done}, (flag, rows)
+
+	# On: only today's non-cancelled orders, across pages, never another Sales Person's.
+	rows, sizes = _all_rows(mine, search=tag, today_only=1, limit=2)
+	assert {r.name for r in rows} == {today_draft, today_open, today_active}, rows
+	assert sizes == [2, 1], sizes
+	assert theirs_today not in {r.name for r in _all_rows(mine, today_only="true")[0]}
+
+	# Stage counts returned with today_only reflect only today's orders.
+	page = _as(mine, sales_person.orders, search=tag, today_only=1)
+	assert [_count(page, s) for s in ("draft", "open", "active", "completed")] == [1, 1, 1, 0], page["stages"]
+
+	# Combines with stage and search and include_cancelled.
+	open_today = _as(mine, sales_person.orders, stage="open", search=mobile, today_only=1)
+	assert [r.name for r in open_today["rows"]] == [today_open]
+
+	with_cancelled = _as(mine, sales_person.orders, search=tag, today_only=1, include_cancelled=1)
+	assert {r.name for r in with_cancelled["rows"]} == {today_draft, today_open, today_active, today_cancelled}
+	assert _count(with_cancelled, "completed") == 1
+
+
+def test_orders_month_filters_rows_counts_and_pages_and_today_takes_precedence(cleanup):
+	from frappe.utils import add_months, getdate, today
+	from nhk.api import sales_person
+	from test_order_form import _mobile
+
+	mine, theirs = _sales_users(2)
+	day = getdate(today())
+	this_month = "%s-%02d" % (day.year, day.month)
+	prev = add_months(day.replace(day=1), -1)
+	prev_month = "%s-%02d" % (prev.year, prev.month)
+	earlier_this_month = day.replace(day=1)
+	prev_day_1 = prev.replace(day=5)
+	prev_day_2 = prev.replace(day=18)
+	tag = "MonthFilter-" + uuid.uuid4().hex[:8]
+	mobile = _mobile()
+
+	this_today = _order_in(cleanup, mine, "Draft", patient_name=tag + " Today")
+	this_open = _order_in(cleanup, mine, "Approved", patient_name=tag + " ThisOpen", mobile=mobile)
+	this_active = _order_in(cleanup, mine, "Active", patient_name=tag + " ThisActive")
+	this_cancelled = _order_in(cleanup, mine, "Cancelled", patient_name=tag + " ThisCancelled")
+	frappe.db.set_value("Sales Order", this_cancelled, "docstatus", 2, update_modified=False)
+	prev_open = _order_in(cleanup, mine, "Approved", patient_name=tag + " PrevOpen")
+	prev_done = _order_in(cleanup, mine, "Completed", patient_name=tag + " PrevDone")
+	theirs_this = _order_in(cleanup, theirs, "Approved", patient_name=tag + " TheirsThis")
+
+	frappe.db.set_value("Sales Order", this_today, "transaction_date", day, update_modified=False)
+	for name in (this_open, this_active, this_cancelled, theirs_this):
+		frappe.db.set_value("Sales Order", name, "transaction_date", earlier_this_month, update_modified=False)
+	frappe.db.set_value("Sales Order", prev_open, "transaction_date", prev_day_1, update_modified=False)
+	frappe.db.set_value("Sales Order", prev_done, "transaction_date", prev_day_2, update_modified=False)
+
+	# This month: only mine's non-cancelled orders in this_month, paged by keyset.
+	rows, sizes = _all_rows(mine, search=tag, month=this_month, limit=2)
+	assert {r.name for r in rows} == {this_today, this_open, this_active}, rows
+	assert sizes == [2, 1], sizes
+	assert theirs_this not in {r.name for r in _all_rows(mine, month=this_month)[0]}
+
+	page = _as(mine, sales_person.orders, search=tag, month=this_month)
+	assert [_count(page, s) for s in ("draft", "open", "active", "completed")] == [1, 1, 1, 0], page["stages"]
+
+	# Previous month: only prev_month's orders and stage counts.
+	prev_rows, _ = _all_rows(mine, search=tag, month=prev_month)
+	assert {r.name for r in prev_rows} == {prev_open, prev_done}, prev_rows
+	prev_page = _as(mine, sales_person.orders, search=tag, month=prev_month)
+	assert [_count(prev_page, s) for s in ("draft", "open", "active", "completed")] == [0, 1, 0, 1], prev_page["stages"]
+
+	# Combines with stage, search and include_cancelled.
+	open_this = _as(mine, sales_person.orders, stage="open", search=mobile, month=this_month)
+	assert [r.name for r in open_this["rows"]] == [this_open]
+	with_cancelled = _as(mine, sales_person.orders, search=tag, month=this_month, include_cancelled=1)
+	assert {r.name for r in with_cancelled["rows"]} == {this_today, this_open, this_active, this_cancelled}
+	assert _count(with_cancelled, "completed") == 1
+
+	# today_only=1 takes precedence over month.
+	today_over_month = _as(mine, sales_person.orders, search=tag, today_only=1, month=prev_month)
+	assert [r.name for r in today_over_month["rows"]] == [this_today], today_over_month["rows"]
+
+	# Invalid month is refused.
+	try:
+		_as(mine, sales_person.orders, month="2026-13")
+	except frappe.ValidationError:
+		return
+	raise AssertionError("an invalid month was accepted by orders()")
 
 if __name__ == "__main__":
 	import harness
