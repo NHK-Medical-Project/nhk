@@ -47,6 +47,7 @@ from this module in V3.
 
 import re
 import secrets
+import unicodedata
 
 import frappe
 from frappe import _
@@ -679,15 +680,26 @@ def _gender(value, other):
 	return value
 
 
-def _mobile(value, label, required=False):
-	"""A phone number as the form stores it: digits, with a leading `+` if one was typed (V3 ticket 44).
+def _clean_phone(value):
+	"""Strip invisible format/control marks, spaces, dashes, parens and dots (V3 ticket 46)."""
+	return "".join(
+		c for c in cstr(value).replace("\uff0b", "+")
+		if not c.isspace()
+		and unicodedata.category(c) not in ("Cf", "Cc", "Pd")
+		and c not in "()\u2212."
+	)
 
-	The only rule is that it is a number, so Indian and international numbers both go in (owner, 19 Dec):
-	no length, no first digit. Spaces and dashes are dropped. An Indian number with its country code
-	(`+91 98450 12345`, `919845012345`) is stored as its 10 digits, as before, so the patient match and
+
+def _mobile(value, label, required=False):
+	"""A phone number as stored: digits with an optional leading `+` (V3 tickets 44, 46).
+
+	The only rule is that it is a number, so Indian and international numbers both go in:
+	no length, no first digit. Invisible copy-paste marks (WhatsApp/Contacts bidi marks),
+	spaces, dashes, parentheses and dots are dropped. An Indian number with its country code
+	(`+91 98450 12345`, `919845012345`) is stored as its 10 digits, so the patient match and
 	the repeat check find it whichever way it was typed.
 	"""
-	number = re.sub(r"[\s-]", "", cstr(value))
+	number = _clean_phone(value)
 	if not number:
 		if required:
 			frappe.throw(_("{0} is required.").format(label))

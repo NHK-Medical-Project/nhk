@@ -305,7 +305,7 @@ def test_a_phone_number_is_digits_with_an_optional_plus_of_any_length(cleanup):
 	}
 	for typed, saved in taken.items():
 		assert clean(typed, "Mobile number") == saved, (typed, clean(typed, "Mobile number"))
-	for typed in ("98abc", "+", "9845+012345", "++447911123456", "(080) 1234", "98.45", "98450/12345", "+ - "):
+	for typed in ("98abc", "NA", "+", "9845+012345", "++447911123456", "98450/12345", "+ - "):
 		try:
 			clean(typed, "WhatsApp number")
 		except frappe.ValidationError as exc:
@@ -321,6 +321,55 @@ def test_an_indian_number_is_saved_as_ten_digits_as_before(cleanup):
 			"91 98450 12345", "919845012345"):
 		assert clean(typed, "Mobile number") == "9845012345", (typed, clean(typed, "Mobile number"))
 	assert clean("", "WhatsApp number") == "" and clean("  ", "WhatsApp number") == ""
+
+
+def test_pasted_phone_numbers_with_invisible_marks_and_formatting_are_cleaned(cleanup):
+	"""Drop WhatsApp/Contacts marks, Unicode dashes, parens and dots (V3 ticket 46)."""
+	from nhk.api.order_form import _mobile as clean
+
+	taken = {
+		"\u202a+91 98765 43210\u202c": "9876543210",
+		"\u202a91 98765 43210\u202c": "9876543210",
+		"98765 43210\u202c": "9876543210",
+		"\u200e+91 98765 43210": "9876543210",
+		"\u200f+91 98765 43210": "9876543210",
+		"\u200b+91 98765 43210": "9876543210",
+		"\ufeff+91 98765 43210": "9876543210",
+		"\u2066+91 98765 43210\u2069": "9876543210",
+		"+91\u00a098765\u00a043210\u202c": "9876543210",
+		"\t98765 43210": "9876543210",
+		"+91\u201198765\u201143210": "9876543210",
+		"+91\u20139876543210": "9876543210",
+		"+91\u20149876543210": "9876543210",
+		"+91\u22129876543210": "9876543210",
+		"(+91) 98765 43210": "9876543210",
+		"+1 (415) 555-0199": "+14155550199",
+		"+91.98765.43210": "9876543210",
+		"(080) 1234": "0801234",
+		"\uff0b91 98765 43210": "9876543210",
+		"\u202a+44 (7911) 123\u2011456\u202c": "+447911123456",
+	}
+	for typed, saved in taken.items():
+		got = clean(typed, "Mobile number")
+		assert got == saved, (typed, got)
+	assert clean("\u202a \u202c", "WhatsApp number") == ""
+	try:
+		clean("\u202a \u202c", "Mobile number", required=True)
+	except frappe.ValidationError as exc:
+		assert "Mobile number is required" in str(exc), exc
+	else:
+		raise AssertionError("accepted invisible-only required mobile")
+	bad = (
+		"98abc", "NA", "+", "9845+012345", "++447911123456",
+		"98450/12345", "\u202a98abc\u202c",
+	)
+	for typed in bad:
+		try:
+			clean(typed, "Mobile number")
+		except frappe.ValidationError as exc:
+			assert "Mobile number" in str(exc), exc
+			continue
+		raise AssertionError(f"took {typed!r}")
 
 
 def test_the_form_takes_international_and_short_numbers(cleanup):
@@ -384,6 +433,30 @@ def test_the_page_puts_no_length_on_a_phone_number(cleanup):
 	for field in ("mobile", "whatsapp", "alternate_mobile"):
 		tag = page.split('id="%s"' % field, 1)[1].split(">", 1)[0]
 		assert "maxlength" not in tag and "pattern" not in tag, (field, tag)
+
+
+def test_the_page_strips_invisible_format_marks_on_phone_inputs(cleanup):
+	with open(os.path.join(os.path.dirname(_order_form.__file__), "..", "www", "order-form.html"),
+			encoding="utf-8") as f:
+		page = f.read()
+	block = page.split("const INVISIBLE_PHONE_MARKS", 1)[1].split("const value", 1)[0]
+	for token in (r"\u200B-\u200F", r"\u202A-\u202E", r"\u2066-\u2069", r"\uFEFF"):
+		assert token in block, token
+	for field in ('"mobile"', '"whatsapp"', '"alternate_mobile"', '"input"', '"paste"'):
+		assert field in block, field
+
+
+def test_the_form_accepts_whatsapp_pasted_phone_numbers(cleanup):
+	user = _sales_users(1)[0]
+	raw_ten = _mobile()
+	pasted_mobile = f"\u202a+91 {raw_ten[:5]} {raw_ten[5:]}\u202c"
+	pasted_wa = f"{raw_ten[:5]}\u00a0{raw_ten[5:]}\u202c"
+	pasted_alt = f"+91\u2011{raw_ten[:5]}\u2011{raw_ten[5:]}"
+	name = _submit(cleanup, user, mobile=pasted_mobile, whatsapp=pasted_wa,
+		alternate_mobile=pasted_alt)
+	so = frappe.get_doc("Sales Order", name)
+	assert (so.custom_of_mobile, so.custom_of_whatsapp, so.custom_of_alternate_mobile) == (
+		raw_ten, raw_ten, raw_ten)
 
 
 def test_the_desk_customer_mobile_number_is_a_normal_data_field(cleanup):

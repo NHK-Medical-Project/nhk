@@ -539,6 +539,25 @@
 		if (other) $("gender_other").focus();
 	});
 	$("study_date").min = new Date().toISOString().slice(0, 10);
+	const INVISIBLE_PHONE_MARKS = /[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g;
+	["mobile", "whatsapp", "alternate_mobile"].forEach((id) => {
+		const el = $(id);
+		if (!el) return;
+		const strip = () => {
+			const pos = el.selectionStart;
+			const cleaned = el.value.replace(INVISIBLE_PHONE_MARKS, "");
+			if (cleaned === el.value) return;
+			const before = pos == null
+				? null
+				: el.value.slice(0, pos).replace(INVISIBLE_PHONE_MARKS, "").length;
+			el.value = cleaned;
+			if (before != null && document.activeElement === el) {
+				el.setSelectionRange(before, before);
+			}
+		};
+		el.addEventListener("input", strip);
+		el.addEventListener("paste", () => setTimeout(strip, 0));
+	});
 
 	const value = (name) => (form.querySelector('[name="' + name + '"]:checked') || {}).value || "";
 	const isSleep = () => value("kind") === K.diagnostic && value("test") === C.sleep_study;
