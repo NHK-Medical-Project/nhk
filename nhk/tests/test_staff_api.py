@@ -1080,6 +1080,45 @@ def test_the_list_carries_each_visits_address(cleanup):
 		_as("Administrator")
 	assert row["address"] == addresses.for_order(row.sales_order_id, row.area, row.patient_id)["address"]
 
+
+def test_job_returns_pickup_remark_and_reason_when_set_and_none_when_blank(cleanup):
+	from nhk.api import staff
+
+	visit = _visit(cleanup, type_="Pickup")
+	order = frappe.db.get_value("Technician Visit Entry", visit, "sales_order_id")
+	assert order
+	orig = frappe.db.get_value(
+		"Sales Order", order, ["pickup_remark", "pickup_reason"], as_dict=True
+	)
+	_on_duty(cleanup)
+	try:
+		frappe.db.set_value(
+			"Sales Order",
+			order,
+			{
+				"pickup_remark": "  Collect humidifier too\nCall daughter  ",
+				"pickup_reason": "Other Reason",
+			},
+			update_modified=False,
+		)
+		o = staff.job(visit)["order"]
+		assert o["pickup_remark"] == "Collect humidifier too\nCall daughter", o
+		assert o["pickup_reason"] == "Other Reason", o
+
+		frappe.db.set_value(
+			"Sales Order",
+			order,
+			{"pickup_remark": "  ", "pickup_reason": None},
+			update_modified=False,
+		)
+		blank = staff.job(visit)["order"]
+		assert blank["pickup_remark"] is None, blank
+		assert blank["pickup_reason"] is None, blank
+	finally:
+		_as("Administrator")
+		frappe.db.set_value("Sales Order", order, orig, update_modified=False)
+
+
 if __name__ == "__main__":
 	import harness
 	raise SystemExit(harness.run(sys.modules[__name__]))

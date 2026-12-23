@@ -276,6 +276,17 @@ def job(visit_id):
 	from nhk.custom_script import get_sales_order_details
 
 	detail = get_sales_order_details(visit.sales_order_id) if visit.sales_order_id else {}
+	order_pickup = (
+		frappe.db.get_value(
+			"Sales Order",
+			visit.sales_order_id,
+			["pickup_date", "pickup_reason", "pickup_remark"],
+			as_dict=True,
+		)
+		or {}
+		if visit.sales_order_id
+		else {}
+	)
 	where = addresses.for_order(visit.sales_order_id, visit.area, visit.patient_id)
 
 	# The desk call returns the full ledger. A technician needs to know what is
@@ -317,6 +328,9 @@ def job(visit_id):
 		},
 		"order": {
 			**detail,
+			"pickup_date": order_pickup.get("pickup_date"),
+			"pickup_reason": (order_pickup.get("pickup_reason") or "").strip() or None,
+			"pickup_remark": (order_pickup.get("pickup_remark") or "").strip() or None,
 			# What to show, and what to open in Maps -- the Maps link written in
 			# the free-text address wins for navigation even when the linked
 			# Address is what is shown (`nhk.api.addresses`).

@@ -416,6 +416,41 @@ def test_one_order_has_its_customer_items_what_is_owed_and_its_visits(cleanup):
 	assert not set(o) & {"per_billed", "per_delivered", "skip_delivery_note", "has_undelivered_item"}, set(o)
 
 
+def test_sales_order_returns_pickup_remark_and_reason_when_set_and_none_when_blank(cleanup):
+	from nhk.api import ops
+
+	order = frappe.db.get_value("Sales Order", {"docstatus": 1}, "name")
+	assert order
+	orig = frappe.db.get_value(
+		"Sales Order", order, ["pickup_remark", "pickup_reason"], as_dict=True
+	)
+	try:
+		frappe.db.set_value(
+			"Sales Order",
+			order,
+			{
+				"pickup_remark": "  Call son before arriving\nBring CPAP bag  ",
+				"pickup_reason": "Patient recovered",
+			},
+			update_modified=False,
+		)
+		o = _as(office_only(), ops.sales_order, order)["order"]
+		assert o["pickup_remark"] == "Call son before arriving\nBring CPAP bag", o
+		assert o["pickup_reason"] == "Patient recovered", o
+
+		frappe.db.set_value(
+			"Sales Order",
+			order,
+			{"pickup_remark": "   \n  ", "pickup_reason": ""},
+			update_modified=False,
+		)
+		blank = _as(office_only(), ops.sales_order, order)["order"]
+		assert blank["pickup_remark"] is None, blank
+		assert blank["pickup_reason"] is None, blank
+	finally:
+		frappe.db.set_value("Sales Order", order, orig, update_modified=False)
+
+
 def test_a_draft_order_cannot_be_opened(cleanup):
 	from nhk.api import ops
 

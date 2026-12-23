@@ -318,8 +318,8 @@ def sales_order(name):
 	order = frappe.db.get_value(
 		"Sales Order", name,
 		["name", "docstatus", "order_type", "status", "customer", "transaction_date", "delivery_date",
-		 "end_date", "pickup_date", "grand_total", "reason_for_payment_pending",
-		 "per_billed", "per_delivered", "skip_delivery_note"],
+		 "end_date", "pickup_date", "pickup_reason", "pickup_remark", "grand_total",
+		 "reason_for_payment_pending", "per_billed", "per_delivered", "skip_delivery_note"],
 		as_dict=True,
 	)
 	if not order or order.docstatus != 1:
@@ -347,6 +347,8 @@ def sales_order(name):
 		"order": {
 			**detail,
 			**order,
+			"pickup_reason": (order.get("pickup_reason") or "").strip() or None,
+			"pickup_remark": (order.get("pickup_remark") or "").strip() or None,
 			"kind": kinds_of([name])[name],
 			"customer_name": (detail.get("customer_name") or "").strip(),
 			"payment_status": _payment_status(detail),
