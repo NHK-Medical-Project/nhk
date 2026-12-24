@@ -1454,6 +1454,106 @@ def test_the_pickups_board_reads_only_the_orders_it_shows(cleanup):
 			assert {orders["ready"], orders["partly_out"]} <= set(read), read
 
 
+def test_sales_order_returns_order_form_pcc_and_doctor_details(cleanup):
+	from nhk.api import ops
+
+	order = frappe.db.get_value("Sales Order", {"docstatus": 1}, "name")
+	assert order
+
+	sp_row = frappe.db.sql(
+		"""
+		select sp.name, coalesce(
+			nullif(trim(e.cell_number), ''),
+			nullif(trim(u.mobile_no), ''),
+			nullif(trim(u.phone), '')
+		) as mobile
+		from `tabSales Person` sp
+		left join `tabEmployee` e on e.name = sp.employee
+		left join `tabUser` u on u.name = e.user_id
+		where sp.enabled = 1 and sp.is_group = 0
+			and coalesce(
+				nullif(trim(e.cell_number), ''),
+				nullif(trim(u.mobile_no), ''),
+				nullif(trim(u.phone), '')
+			) is not null
+		limit 1
+		""",
+		as_dict=True,
+	)
+	assert sp_row
+	sp_name, sp_mobile = sp_row[0].name, sp_row[0].mobile
+
+	meta = frappe.get_meta("Sales Order")
+	of_fields = [
+		f.fieldname
+		for f in meta.fields
+		if f.fieldname.startswith("custom_of_")
+		and f.fieldtype not in ("Section Break", "Column Break", "Tab Break")
+	]
+	orig_fields = [
+		"sales_person",
+		"custom_pcc_remarks",
+		"custom_referrer_name",
+		"custom_referrer_hospital",
+		"start_date",
+		*of_fields,
+	]
+	orig = frappe.db.get_value("Sales Order", order, orig_fields, as_dict=True)
+
+	try:
+		blank_of = {f: None for f in of_fields}
+		frappe.db.set_value(
+			"Sales Order",
+			order,
+			{
+				**blank_of,
+				"sales_person": sp_name,
+				"custom_pcc_remarks": "  Deliver after 6 PM  ",
+				"custom_referrer_name": "  Dr. Rao  ",
+				"custom_referrer_hospital": "  Fortis  ",
+				"start_date": "2026-12-24",
+				"custom_of_kind": "Diagnostic Study",
+				"custom_of_test": "Sleep Study Test",
+				"custom_of_height": "170 cm",
+				"custom_of_weight": "74 kg",
+				"custom_of_age": "48",
+				"custom_of_gender": "Female",
+				"custom_of_sleep_time": "23:00:00",
+				"custom_of_wake_time": "06:30:00",
+				"custom_of_study_date": "2026-12-25",
+				"custom_of_symptoms": "Snoring",
+			},
+			update_modified=False,
+		)
+		o = _as(office_only(), ops.sales_order, order)["order"]
+		assert o["sales_person"] == sp_name, o
+		assert o["sales_person_mobile"] == sp_mobile, o
+		assert o["pcc_remarks"] == "Deliver after 6 PM", o
+		assert o["doctor_name"] == "Dr. Rao", o
+		assert o["hospital_name"] == "Fortis", o
+		assert o["start_date"] == "2026-12-24", o
+		form = o["form"]
+		assert form["height"] == "170 cm" and form["weight"] == "74 kg", form
+		assert form["sleep_time"] == "11:00 PM" and form["wake_time"] == "6:30 AM", form
+		assert form["symptoms"] == "Snoring", form
+		assert not any(k.startswith("custom_referrer") for k in o), o
+		for forbidden in ("requests", "reminders", "timeline"):
+			assert forbidden not in o, (forbidden, o)
+
+		# Blank form -> {}
+		frappe.db.set_value(
+			"Sales Order",
+			order,
+			{**blank_of, "sales_person": None, "custom_pcc_remarks": "  "},
+			update_modified=False,
+		)
+		blank = _as(office_only(), ops.sales_order, order)["order"]
+		assert blank["form"] == {}, blank
+		assert blank["sales_person"] is None and blank["sales_person_mobile"] is None, blank
+		assert blank["pcc_remarks"] is None, blank
+	finally:
+		frappe.db.set_value("Sales Order", order, orig, update_modified=False)
+
 if __name__ == "__main__":
 	import harness
 	raise SystemExit(harness.run(sys.modules[__name__]))

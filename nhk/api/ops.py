@@ -332,8 +332,11 @@ def sales_order(name):
 		order.pop(field)
 
 	from nhk.api import addresses, visits
+	from nhk.api.order_form import form_answers
+	from nhk.api.sales_person import PCC_REMARKS, sales_person_mobile
 	from nhk.custom_script import get_sales_order_details
 
+	so_doc = frappe.get_doc("Sales Order", name)
 	detail = get_sales_order_details(name)
 	for key in _LEDGER_KEYS:
 		detail.pop(key, None)
@@ -349,6 +352,13 @@ def sales_order(name):
 			**order,
 			"pickup_reason": (order.get("pickup_reason") or "").strip() or None,
 			"pickup_remark": (order.get("pickup_remark") or "").strip() or None,
+			"form": form_answers(so_doc),
+			"sales_person": (so_doc.get("sales_person") or "").strip() or None,
+			"sales_person_mobile": sales_person_mobile(so_doc.get("sales_person")),
+			"pcc_remarks": (so_doc.get(PCC_REMARKS) or "").strip() or None,
+			"doctor_name": (so_doc.get("custom_referrer_name") or "").strip() or None,
+			"hospital_name": (so_doc.get("custom_referrer_hospital") or "").strip() or None,
+			"start_date": str(so_doc.get("start_date")) if so_doc.get("start_date") else None,
 			"kind": kinds_of([name])[name],
 			"customer_name": (detail.get("customer_name") or "").strip(),
 			"payment_status": _payment_status(detail),

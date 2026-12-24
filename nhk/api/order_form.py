@@ -53,7 +53,7 @@ import frappe
 from frappe import _
 from frappe.email.email_body import get_email, get_message_id
 from frappe.rate_limiter import rate_limit
-from frappe.utils import add_to_date, cstr, get_url, getdate, now_datetime, today
+from frappe.utils import add_to_date, cstr, formatdate, get_url, getdate, now_datetime, today
 from frappe.utils.data import get_host_name_from_request
 
 from nhk.api import notify
@@ -833,3 +833,47 @@ def refuse_placeholder_on_submit(doc, method=None):
 	if rows:
 		frappe.throw(_("Replace the order form request in row {0} with the actual item before submitting.").format(
 			", ".join(str(i) for i in rows)))
+
+
+def form_answers(doc):
+	"""The order form's answered questions (`custom_of_<question>`), formatted for display.
+
+	Dates and times read as a person writes them, blank answers are left out
+	(so a desk-created order with no form answers returns `{}`), and the sleep
+	study's own questions (`SLEEP_STUDY_ANSWERS`) appear only when
+	`custom_of_test == SLEEP_STUDY` (V3 ticket 18 / V3 ticket 48).
+	"""
+	if not doc:
+		return {}
+	sleep_study = doc.get("custom_of_test") == SLEEP_STUDY
+	answers = {}
+	for f in doc.meta.fields:
+		if not f.fieldname.startswith("custom_of_") or f.fieldtype in (
+			"Section Break",
+			"Column Break",
+			"Tab Break",
+		):
+			continue
+		question = f.fieldname[len("custom_of_") :]
+		if question in SLEEP_STUDY_ANSWERS and not sleep_study:
+			continue
+		val = _readable_answer(doc.get(f.fieldname), f.fieldtype)
+		if val is None:
+			continue
+		if isinstance(val, str):
+			val = val.strip()
+			if not val:
+				continue
+		answers[question] = val
+	return answers
+
+
+def _readable_answer(value, fieldtype):
+	"""A Time as `6:30 AM`, a Date in the site's date format; anything else as stored."""
+	if value in (None, "") or (isinstance(value, str) and not value.strip()):
+		return None
+	if fieldtype == "Time":
+		return frappe.utils.get_time(value).strftime("%I:%M %p").lstrip("0")
+	if fieldtype == "Date":
+		return formatdate(value)
+	return value

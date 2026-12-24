@@ -1119,6 +1119,187 @@ def test_job_returns_pickup_remark_and_reason_when_set_and_none_when_blank(clean
 		frappe.db.set_value("Sales Order", order, orig, update_modified=False)
 
 
+def test_job_returns_order_form_pcc_and_doctor_details(cleanup):
+	from nhk.api import addresses, staff
+
+	visit = _visit(cleanup)
+	order = frappe.db.get_value("Technician Visit Entry", visit, "sales_order_id")
+	assert order
+
+	sp_row = frappe.db.sql(
+		"""
+		select sp.name, coalesce(
+			nullif(trim(e.cell_number), ''),
+			nullif(trim(u.mobile_no), ''),
+			nullif(trim(u.phone), '')
+		) as mobile
+		from `tabSales Person` sp
+		left join `tabEmployee` e on e.name = sp.employee
+		left join `tabUser` u on u.name = e.user_id
+		where sp.enabled = 1 and sp.is_group = 0
+			and coalesce(
+				nullif(trim(e.cell_number), ''),
+				nullif(trim(u.mobile_no), ''),
+				nullif(trim(u.phone), '')
+			) is not null
+		limit 1
+		""",
+		as_dict=True,
+	)
+	assert sp_row, "need an enabled Sales Person with a phone number on nhk-test.local"
+	sp_name, sp_mobile = sp_row[0].name, sp_row[0].mobile
+
+	meta = frappe.get_meta("Sales Order")
+	of_fields = [
+		f.fieldname
+		for f in meta.fields
+		if f.fieldname.startswith("custom_of_")
+		and f.fieldtype not in ("Section Break", "Column Break", "Tab Break")
+	]
+	orig_fields = [
+		"sales_person",
+		"custom_pcc_remarks",
+		"custom_referrer_name",
+		"custom_referrer_hospital",
+		"start_date",
+		"end_date",
+		"permanent_address",
+		"permanent_address_link",
+		"delivery_address",
+		*of_fields,
+	]
+	orig = frappe.db.get_value("Sales Order", order, orig_fields, as_dict=True)
+	customer = frappe.db.get_value("Sales Order", order, "customer")
+	orig_coords = frappe.db.get_value(
+		"Customer",
+		customer,
+		["custom_google_map_latitude", "custom_google_map_longitude"],
+		as_dict=True
+	)
+
+	_on_duty(cleanup)
+	try:
+		blank_of = {f: None for f in of_fields}
+		# 1. Sleep Study order with full Order Form + PCC + Doctor + Rental dates
+		frappe.db.set_value(
+			"Sales Order",
+			order,
+			{
+				**blank_of,
+				"sales_person": sp_name,
+				"custom_pcc_remarks": "  Call daughter before arriving\nPatient uses oxygen  ",
+				"custom_referrer_name": "  Dr. Meera Nair  ",
+				"custom_referrer_hospital": "  Apollo Hospital  ",
+				"start_date": "2026-12-24",
+				"end_date": "2026-12-26",
+				"custom_of_kind": "Diagnostic Study",
+				"custom_of_test": "Sleep Study Test",
+				"custom_of_age": "54",
+				"custom_of_gender": "Male",
+				"custom_of_height": "5 ft 9 in",
+				"custom_of_weight": "82 kg",
+				"custom_of_diagnosis": "Suspected OSA",
+				"custom_of_whatsapp": "9876543210",
+				"custom_of_alternate_mobile": "9123456789",
+				"custom_of_delivery_time": "8:00 PM",
+				"custom_of_delivery_remarks": "Ring bell twice",
+				"custom_of_profession": "Engineer",
+				"custom_of_languages": "English, Hindi",
+				"custom_of_sleep_time": "22:30:00",
+				"custom_of_wake_time": "06:15:00",
+				"custom_of_study_date": "2026-12-25",
+				"custom_of_symptoms": "Snoring, Daytime sleepiness",
+				"custom_of_gps_location": "https://maps.app.goo.gl/testTicket48Pin",
+				"permanent_address": "Flat 4B, Green Park",
+				"permanent_address_link": None,
+			},
+			update_modified=False,
+		)
+		frappe.db.set_value(
+			"Customer",
+			customer,
+			{"custom_google_map_latitude": 0, "custom_google_map_longitude": 0},
+			update_modified=False,
+		)
+		o = staff.job(visit)["order"]
+		assert o["sales_person"] == sp_name, o
+		assert o["sales_person_mobile"] == sp_mobile, o
+		assert o["pcc_remarks"] == "Call daughter before arriving\nPatient uses oxygen", o
+		assert o["doctor_name"] == "Dr. Meera Nair", o
+		assert o["hospital_name"] == "Apollo Hospital", o
+		assert o["order_type"], o
+		assert o["start_date"] == "2026-12-24", o
+		assert o["end_date"] == "2026-12-26", o
+		form = o["form"]
+		assert isinstance(form, dict), form
+		assert form["height"] == "5 ft 9 in" and form["weight"] == "82 kg", form
+		assert form["age"] == "54" and form["gender"] == "Male", form
+		assert form["sleep_time"] == "10:30 PM" and form["wake_time"] == "6:15 AM", form
+		assert form["study_date"] == frappe.utils.formatdate("2026-12-25"), form
+		assert form["symptoms"] == "Snoring, Daytime sleepiness", form
+		assert form["languages"] == "English, Hindi" and form["profession"] == "Engineer", form
+		assert form["diagnosis"] == "Suspected OSA", form
+		assert form["whatsapp"] == "9876543210" and form["alternate_mobile"] == "9123456789", form
+		assert form["delivery_time"] == "8:00 PM" and form["delivery_remarks"] == "Ring bell twice", form
+		# custom_of_gps_location fallback in addresses.for_order
+		assert o["map_url"] == "https://maps.app.goo.gl/testTicket48Pin", o
+		addr = addresses.for_order(order)
+		assert addr["map_url"] == "https://maps.app.goo.gl/testTicket48Pin"
+		# No commission, grand_total, or internal PCC fields exposed
+		assert not any(k.startswith("custom_referrer") for k in o), o
+		for forbidden in ("grand_total", "requests", "reminders", "timeline"):
+			assert forbidden not in o, (forbidden, o)
+
+		# 2. Non-Sleep Study form excludes the 6 Sleep Study answers
+		frappe.db.set_value(
+			"Sales Order",
+			order,
+			{
+				"custom_of_kind": "Rent",
+				"custom_of_test": None,
+				"custom_of_sleep_time": "14:42:00",
+				"custom_of_wake_time": "14:42:00",
+			},
+			update_modified=False,
+		)
+		non_sleep = staff.job(visit)["order"]["form"]
+		assert non_sleep["height"] == "5 ft 9 in", non_sleep
+		assert not {
+			"sleep_time",
+			"wake_time",
+			"study_date",
+			"profession",
+			"languages",
+			"symptoms",
+		} & set(non_sleep), non_sleep
+
+		# 3. Blank / desk-created order returns empty form dict and None for blank fields
+		frappe.db.set_value(
+			"Sales Order",
+			order,
+			{
+				**blank_of,
+				"sales_person": None,
+				"custom_pcc_remarks": "   ",
+				"custom_referrer_name": "",
+				"custom_referrer_hospital": None,
+				"start_date": None,
+				"end_date": None,
+			},
+			update_modified=False,
+		)
+		blank = staff.job(visit)["order"]
+		assert blank["form"] == {}, blank
+		assert blank["sales_person"] is None and blank["sales_person_mobile"] is None, blank
+		assert blank["pcc_remarks"] is None, blank
+		assert blank["doctor_name"] is None and blank["hospital_name"] is None, blank
+		assert blank["start_date"] is None and blank["end_date"] is None, blank
+	finally:
+		_as("Administrator")
+		frappe.db.set_value("Sales Order", order, orig, update_modified=False)
+		if customer and orig_coords is not None:
+			frappe.db.set_value("Customer", customer, orig_coords, update_modified=False)
+
 if __name__ == "__main__":
 	import harness
 	raise SystemExit(harness.run(sys.modules[__name__]))

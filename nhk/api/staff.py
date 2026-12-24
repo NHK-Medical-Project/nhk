@@ -273,20 +273,12 @@ def job(visit_id):
 
 	visit = owned_visit(visit_id, technician=technician)
 
+	from nhk.api.order_form import form_answers
+	from nhk.api.sales_person import PCC_REMARKS, sales_person_mobile
 	from nhk.custom_script import get_sales_order_details
 
 	detail = get_sales_order_details(visit.sales_order_id) if visit.sales_order_id else {}
-	order_pickup = (
-		frappe.db.get_value(
-			"Sales Order",
-			visit.sales_order_id,
-			["pickup_date", "pickup_reason", "pickup_remark"],
-			as_dict=True,
-		)
-		or {}
-		if visit.sales_order_id
-		else {}
-	)
+	so_doc = frappe.get_doc("Sales Order", visit.sales_order_id) if visit.sales_order_id else None
 	where = addresses.for_order(visit.sales_order_id, visit.area, visit.patient_id)
 
 	# The desk call returns the full ledger. A technician needs to know what is
@@ -328,12 +320,34 @@ def job(visit_id):
 		},
 		"order": {
 			**detail,
-			"pickup_date": order_pickup.get("pickup_date"),
-			"pickup_reason": (order_pickup.get("pickup_reason") or "").strip() or None,
-			"pickup_remark": (order_pickup.get("pickup_remark") or "").strip() or None,
-			# What to show, and what to open in Maps -- the Maps link written in
-			# the free-text address wins for navigation even when the linked
-			# Address is what is shown (`nhk.api.addresses`).
+			"pickup_date": so_doc.get("pickup_date") if so_doc else None,
+			"pickup_reason": (so_doc.get("pickup_reason") or "").strip() or None
+			if so_doc
+			else None,
+			"pickup_remark": (so_doc.get("pickup_remark") or "").strip() or None
+			if so_doc
+			else None,
+			"form": form_answers(so_doc),
+			"sales_person": (so_doc.get("sales_person") or "").strip() or None
+			if so_doc
+			else None,
+			"sales_person_mobile": sales_person_mobile(so_doc.get("sales_person"))
+			if so_doc
+			else None,
+			"pcc_remarks": (so_doc.get(PCC_REMARKS) or "").strip() or None if so_doc else None,
+			"doctor_name": (so_doc.get("custom_referrer_name") or "").strip() or None
+			if so_doc
+			else None,
+			"hospital_name": (so_doc.get("custom_referrer_hospital") or "").strip() or None
+			if so_doc
+			else None,
+			"order_type": (so_doc.get("order_type") or "").strip() or None if so_doc else None,
+			"start_date": str(so_doc.get("start_date"))
+			if so_doc and so_doc.get("start_date")
+			else None,
+			"end_date": str(so_doc.get("end_date"))
+			if so_doc and so_doc.get("end_date")
+			else None,
 			"address": where["address"],
 			"map_url": where["map_url"],
 		},

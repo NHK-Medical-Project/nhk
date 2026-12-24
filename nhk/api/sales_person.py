@@ -29,10 +29,9 @@ from nhk.api.order_form import (
 	REFERRER_FIELD,
 	REFERRER_HOSPITAL,
 	REFERRER_NAME,
-	SLEEP_STUDY,
-	SLEEP_STUDY_ANSWERS,
 	choices,
 	draft_from_order,
+	form_answers,
 	links_of,
 	referrer_values,
 )
@@ -156,6 +155,31 @@ def login_of(sales_person: str | None) -> str | None:
 	if not user or sales_person_of(user) != sales_person or not frappe.db.get_value("User", user, "enabled"):
 		return None
 	return user
+
+
+def sales_person_mobile(sales_person: str | None) -> str | None:
+	"""The Sales Person's contact number: Employee `cell_number`, else linked User
+	`mobile_no` or `phone`. Returns None when missing. Never throws."""
+	sp = cstr(sales_person).strip()
+	if not sp:
+		return None
+	row = frappe.db.sql(
+		"""
+		select coalesce(
+			nullif(trim(e.cell_number), ''),
+			nullif(trim(u.mobile_no), ''),
+			nullif(trim(u.phone), '')
+		) as mobile
+		from `tabSales Person` sp
+		left join `tabEmployee` e on e.name = sp.employee
+		left join `tabUser` u on u.name = e.user_id
+		where sp.name = %s
+		limit 1
+		""",
+		sp,
+		as_dict=True,
+	)
+	return (row[0].mobile or "").strip() or None if row else None
 
 
 def _own_order(name):
@@ -394,35 +418,7 @@ def order(name):
 	}
 
 
-def _form_answers(doc):
-	"""The order form's answers by question (`custom_of_<question>`), as the order details list them.
-
-	Dates and times read as a person writes them, and the sleep study's own
-	questions (`SLEEP_STUDY_ANSWERS`) only on a sleep study, as the desk shows
-	its Sleep Study section: rentals showed the submission's own time as Wake up
-	time (V3 ticket 18, demo bug B6).
-	"""
-	sleep_study = doc.get("custom_of_test") == SLEEP_STUDY
-	answers = {}
-	for f in doc.meta.fields:
-		if not f.fieldname.startswith("custom_of_") or f.fieldtype in ("Section Break", "Column Break", "Tab Break"):
-			continue
-		question = f.fieldname[len("custom_of_"):]
-		if question in SLEEP_STUDY_ANSWERS and not sleep_study:
-			continue
-		answers[question] = _readable(doc.get(f.fieldname), f.fieldtype)
-	return answers
-
-
-def _readable(value, fieldtype):
-	"""A Time as `6:30 AM`, a Date in the site's date format; anything else as stored."""
-	if value in (None, ""):
-		return value
-	if fieldtype == "Time":
-		return frappe.utils.get_time(value).strftime("%I:%M %p").lstrip("0")
-	if fieldtype == "Date":
-		return formatdate(value)
-	return value
+_form_answers = form_answers
 
 
 def _visits_of(orders, latest_of_each_type=False):

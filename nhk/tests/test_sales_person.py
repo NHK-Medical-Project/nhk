@@ -1575,6 +1575,16 @@ def test_orders_month_filters_rows_counts_and_pages_and_today_takes_precedence(c
 		return
 	raise AssertionError("an invalid month was accepted by orders()")
 
+def test_shared_form_answers_matches_sales_person_order(cleanup):
+	from nhk.api import order_form, sales_person
+	from test_order_form import _sleep_study
+
+	mine = _sales_users(1)[0]
+	date = frappe.utils.add_days(frappe.utils.today(), 3)
+	name = _submit(cleanup, mine, **_sleep_study(study_date=date))
+	doc = frappe.get_doc("Sales Order", name)
+	assert order_form.form_answers(doc) == _as(mine, sales_person.order, name)["form"]
+
 if __name__ == "__main__":
 	import harness
 	raise SystemExit(harness.run(sys.modules[__name__]))
