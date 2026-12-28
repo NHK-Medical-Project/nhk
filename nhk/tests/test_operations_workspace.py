@@ -12,6 +12,7 @@ import json
 import os
 import re
 import sys
+from urllib.parse import parse_qsl, urlsplit
 
 import frappe
 from frappe.utils import add_days, today
@@ -41,9 +42,10 @@ def _shipped(doctype):
 
 
 def _counters(user):
+	"""Every counter, counted now: the tests change orders, so they never read a cached count."""
 	from nhk.api import operations_desk
 
-	return {c["key"]: c for c in _as(user, operations_desk.counters)}
+	return {c["key"]: c for c in _as(user, operations_desk.counters, refresh=1)}
 
 
 def _report_rows(user, **filters):
@@ -97,12 +99,35 @@ def test_the_app_ships_the_operations_workspace_with_its_two_blocks(cleanup):
 	assert workspace["public"] == 1 and not workspace["is_hidden"]
 
 
+def test_the_technician_planner_shortcut_comes_first_under_the_heading(cleanup):
+	"""V3 ticket 40 (the owner, 19 Dec: "it is important, we don't want it at the bottom"): the Technician Planner
+	shortcut is the first thing under the Operations heading, above the counters, wide enough to read on a laptop.
+	Draft Orders and NHK Technician stay under Also. A migrate installs it so."""
+	def blocks(content):
+		return [(b["type"], b["data"].get("shortcut_name") or b["data"].get("custom_block_name")
+			or re.sub(r"<[^>]+>", "", b["data"].get("text", ""))) for b in json.loads(content)]
+
+	shipped = _shipped("Workspace")[WORKSPACE]
+	assert blocks(shipped["content"]) == [
+		("header", "Operations"), ("shortcut", "Technician Planner"),
+		("custom_block", "Operations Orders"), ("custom_block", "Operations Tasks"),
+		("header", "Also"), ("shortcut", "Draft Orders"), ("shortcut", "NHK Technician"),
+	], blocks(shipped["content"])
+	planner = json.loads(shipped["content"])[1]
+	assert planner["data"]["col"] >= 4, planner
+	assert [s["label"] for s in sorted(shipped["shortcuts"], key=lambda s: s["idx"])] == [
+		"Technician Planner", "Draft Orders", "NHK Technician"], shipped["shortcuts"]
+
+	installed = frappe.get_doc("Workspace", WORKSPACE)
+	assert blocks(installed.content) == blocks(shipped["content"]), "run bench migrate"
+
+
 def test_the_blocks_call_whitelisted_server_functions_that_exist(cleanup):
 	blocks = _shipped("Custom HTML Block")
 	called = set()
 	for block in BLOCKS:
 		called |= set(re.findall(r"""["'](nhk\.api\.[\w.]+)["']""", blocks[block]["script"]))
-	assert {"nhk.api.operations_desk.counters", "nhk.api.request_queue.desk_tasks",
+	assert {"nhk.api.operations_desk.counters", "nhk.api.operations_desk.date_range", "nhk.api.request_queue.desk_tasks",
 		"nhk.api.request_queue.take", "nhk.api.request_queue.complete"} <= called, called
 	for path in called:
 		fn = frappe.get_attr(path)
@@ -139,7 +164,8 @@ def test_the_reports_stage_filter_offers_the_counters_stages_in_order(cleanup):
 
 	path = frappe.get_app_path("nhk", "nhk", "report", "operations_orders", "operations_orders.js")
 	with open(path) as f:
-		options = re.findall(r'value: "(\w+)", label: __\("([^"]+)"\)', f.read())
+		stage_filter = f.read().split('fieldname: "stage"', 1)[1].split("fieldname:", 1)[0]
+	options = re.findall(r'value: "(\w+)", label: __\("([^"]+)"\)', stage_filter)
 	assert options == [(s.key, s.label) for s in operations_desk.STAGES], options
 
 
@@ -295,6 +321,372 @@ def test_an_unknown_stage_is_refused(cleanup):
 		assert "everything" in str(exc), exc
 	else:
 		raise AssertionError("an unknown stage listed orders")
+
+
+# --------------------------------------------------------------------------
+# the order-date filter (V3 ticket 36)
+# --------------------------------------------------------------------------
+
+def _dated_counters(user, **dates):
+	from nhk.api import operations_desk
+
+	return {c["key"]: c for c in _as(user, operations_desk.counters, refresh=1, **dates)}
+
+
+def _dated_stages_of(user, name, from_date=None, to_date=None):
+	from nhk.api import operations_desk
+
+	return {key for key in STAGE_KEYS if any(r["name"] == name for r in _as(
+		user, operations_desk.orders, key, sales_order=name, from_date=from_date, to_date=to_date))}
+
+
+def test_with_no_dates_every_counter_is_as_before(cleanup):
+	"""No range, or an empty one, is ticket 21's counters exactly; every order ever made is the same numbers
+	except Billed, no Technician, which then counts every order, not only the last 30 days'."""
+	ops = _operations(cleanup)
+	before = {k: c["count"] for k, c in _counters(ops).items()}
+	for empty in ({"date_range": ""}, {"date_range": "", "from_date": "", "to_date": ""}, {"date_range": None}):
+		counters = _dated_counters(ops, **empty)
+		assert {k: c["count"] for k, c in counters.items()} == before, empty
+		for key, counter in counters.items():
+			assert counter["route"] == "/app/query-report/Operations%%20Orders?stage=%s" % key, counter["route"]
+	assert "last 30 days" in _counters(ops)["no_technician"]["hint"]
+
+	ever = {k: c["count"] for k, c in _dated_counters(ops, from_date="1900-01-01", to_date="2999-12-31").items()}
+	assert {k: v for k, v in ever.items() if k != "no_technician"} == {
+		k: v for k, v in before.items() if k != "no_technician"}, (ever, before)
+	assert ever["no_technician"] >= before["no_technician"]
+
+
+def test_a_date_range_narrows_every_counter_to_orders_dated_in_it(cleanup):
+	ops = _operations(cleanup)
+	user = _sales_users(1)[0]
+	draft, billed = _submit(cleanup, user), _submit(cleanup, user)
+	day = add_days(today(), -3)
+	frappe.db.set_value("Sales Order", draft, "transaction_date", day, update_modified=False)
+	_submitted(cleanup, billed, "Order", order_type="Sales", per_billed=0, transaction_date=day)
+
+	assert _dated_stages_of(ops, draft, day, day) == {"draft"}
+	assert _dated_stages_of(ops, billed, day, day) == {"not_delivered", "no_technician", "total_billed"}
+	# Inclusive at both ends; either end may be left open.
+	assert _dated_stages_of(ops, billed, day, None) == _dated_stages_of(ops, billed, None, day) == {
+		"not_delivered", "no_technician", "total_billed"}
+	for start, end in ((add_days(day, 1), today()), (add_days(day, -10), add_days(day, -1)), (add_days(day, 1), None),
+			(None, add_days(day, -1))):
+		assert _dated_stages_of(ops, draft, start, end) == set(), (start, end)
+		assert _dated_stages_of(ops, billed, start, end) == set(), (start, end)
+
+	one_day = _dated_counters(ops, from_date=day, to_date=day)
+	assert one_day["draft"]["count"] >= 1 and one_day["total_billed"]["count"] >= 1
+	assert one_day["total_billed"]["count"] == frappe.db.count("Sales Order", {"docstatus": 1, "transaction_date": day})
+	assert one_day["draft"]["count"] == frappe.db.count("Sales Order", {"docstatus": 0, "transaction_date": day})
+
+
+def test_with_a_range_each_counter_matches_its_report_and_opens_it_with_the_same_dates(cleanup):
+	from nhk.api import operations_desk
+
+	ops = _operations(cleanup)
+	for asked in ({"date_range": "this_month"}, {"date_range": "last_90_days"},
+			{"date_range": "custom", "from_date": add_days(today(), -45), "to_date": add_days(today(), -5)},
+			{"from_date": add_days(today(), -400)}):
+		dates = _as(ops, operations_desk.date_range, **asked)
+		counters = _dated_counters(ops, **asked)
+		assert list(counters) == STAGE_KEYS
+		for key, counter in counters.items():
+			route = "/app/query-report/Operations%%20Orders?stage=%s&date_range=%s" % (key, dates["date_range"])
+			for field in ("from_date", "to_date"):
+				if dates[field]:
+					route += "&%s=%s" % (field, dates[field])
+			assert counter["route"] == route, (counter["route"], route)
+			# The report run with the filters the counter's link carries.
+			linked = dict(parse_qsl(urlsplit(counter["route"]).query))
+			rows = _report_rows(ops, **linked)
+			assert counter["count"] == len(rows), (asked, key, counter["count"], len(rows))
+
+
+def test_with_a_range_billed_no_technician_counts_the_range_not_the_last_30_days(cleanup):
+	ops = _operations(cleanup)
+	name = _submit(cleanup, _sales_users(1)[0])
+	old = add_days(today(), -40)
+	_submitted(cleanup, name, "Order", order_type="Sales", per_billed=0, transaction_date=old)
+
+	assert "no_technician" not in _stages_of(ops, name)
+	assert "no_technician" in _dated_stages_of(ops, name, add_days(old, -1), today())
+	assert "no_technician" not in _dated_stages_of(ops, name, add_days(today(), -29), today())
+	assert "no_technician" in _dated_stages_of(ops, name, None, old)
+	counter = _dated_counters(ops, date_range="last_90_days")["no_technician"]
+	assert "last 30 days" not in counter["hint"] and "chosen dates" in counter["hint"], counter
+
+
+def test_with_a_range_pickups_due_are_still_due_back_this_month_or_overdue(cleanup):
+	ops = _operations(cleanup)
+	name = _submit(cleanup, _sales_users(1)[0])
+	ordered = add_days(today(), -200)
+	_submitted(cleanup, name, "Active", order_type="Rental", end_date=add_days(today(), -1), transaction_date=ordered)
+
+	assert "pickups_due" in _dated_stages_of(ops, name, ordered, ordered)
+	assert "pickups_due" not in _dated_stages_of(ops, name, add_days(ordered, 1), today())
+	# Due back next year: not a pickup, whatever the range.
+	frappe.db.set_value("Sales Order", name, "end_date", add_days(today(), 400), update_modified=False)
+	assert "pickups_due" not in _dated_stages_of(ops, name, ordered, ordered)
+
+
+def test_the_quick_ranges_are_frappes_with_last_n_days_ending_today(cleanup):
+	from frappe.utils import (get_first_day, get_first_day_of_week, get_last_day, get_last_day_of_week,
+		get_quarter_ending, get_quarter_start, get_year_ending, get_year_start, getdate)
+
+	from nhk.api import operations_desk
+
+	ops = _operations(cleanup)
+	now = getdate(today())
+	last_month = getdate(add_days(get_first_day(now), -1))
+	last_quarter = getdate(add_days(get_quarter_start(now), -1))
+	expected = {
+		"today": (now, now),
+		"yesterday": (add_days(now, -1),) * 2,
+		"this_week": (get_first_day_of_week(now), get_last_day_of_week(now)),
+		"last_week": (get_first_day_of_week(add_days(now, -7)), get_last_day_of_week(add_days(now, -7))),
+		"this_month": (get_first_day(now), get_last_day(now)),
+		"last_month": (get_first_day(last_month), last_month),
+		"this_quarter": (get_quarter_start(now), get_quarter_ending(now)),
+		"last_quarter": (get_quarter_start(last_quarter), last_quarter),
+		"this_year": (get_year_start(now), get_year_ending(now)),
+		"last_year": (get_year_start(add_days(get_year_start(now), -1)), add_days(get_year_start(now), -1)),
+		"last_7_days": (add_days(now, -6), now),
+		"last_30_days": (add_days(now, -29), now),
+		"last_90_days": (add_days(now, -89), now),
+	}
+	assert [k for k, _label in operations_desk.RANGES] == list(expected)
+	for key, (start, end) in expected.items():
+		got = _as(ops, operations_desk.date_range, key)
+		assert (got["date_range"], got["from_date"], got["to_date"]) == (
+			key, str(getdate(start)), str(getdate(end))), (key, got)
+		# A quick range is its own dates, whatever From and To say.
+		assert _as(ops, operations_desk.date_range, key, "2001-01-01", "2001-01-02")["from_date"] == got["from_date"]
+
+
+def test_the_range_is_shown_in_words(cleanup):
+	from frappe.utils import getdate
+
+	from nhk.api import operations_desk
+
+	ops = _operations(cleanup)
+	label = lambda *a: _as(ops, operations_desk.date_range, *a)["label"]  # noqa: E731
+	now = getdate(today())
+	day = lambda d: "%d %s" % (getdate(d).day, getdate(d).strftime("%b"))  # noqa: E731
+	assert label() == label("") == "Order date: All dates"
+	assert label("today") == "Order date: Today (%s)" % day(now)
+	week = _as(ops, operations_desk.date_range, "this_week")
+	assert label("this_week") == "Order date: This Week (%s - %s)" % (day(week["from_date"]), day(week["to_date"]))
+	assert label("custom", "2025-12-01", "2026-01-10") == "Order date: 1 Dec 2025 - 10 Jan 2026"
+	start = "%d-12-01" % now.year
+	assert label("custom", start, start) == "Order date: 1 Dec"
+	assert label(None, start, None) == "Order date: from 1 Dec"
+	assert label("custom", None, start) == "Order date: up to 1 Dec"
+	assert _as(ops, operations_desk.date_range, None, start)["date_range"] == "custom"
+	# Another year is named.
+	year = now.year - 1
+	assert label("last_year") == "Order date: Last Year (1 Jan %d - 31 Dec %d)" % (year, year)
+	assert label("custom", "%d-12-25" % year, "%d-01-05" % now.year) == "Order date: 25 Dec %d - 5 Jan %d" % (
+		year, now.year)
+
+
+def test_a_wrong_range_or_date_is_refused(cleanup):
+	from nhk.api import operations_desk
+
+	ops = _operations(cleanup)
+	for fn in (operations_desk.counters, operations_desk.date_range):
+		for args in (("forever",), ("custom", "18-12-2026"), ("custom", "October-01"), ("custom", "2026-02-30"),
+				("custom", None, "soon"), ("custom", "2026-12-10", "2026-12-01")):
+			try:
+				_as(ops, fn, *args)
+			except frappe.ValidationError:
+				pass
+			else:
+				raise AssertionError("%s accepted %s" % (fn.__name__, args))
+	for dates in ({"from_date": "2026-12-10", "to_date": "2026-12-01"}, {"from_date": "soon"},
+			{"to_date": "October-01"}):
+		try:
+			_as(ops, operations_desk.orders, "draft", **dates)
+		except frappe.ValidationError:
+			pass
+		else:
+			raise AssertionError("orders accepted %s" % dates)
+	assert _refused(_sales_person_only(), operations_desk.date_range, "today")
+
+
+def test_the_reports_date_filters_offer_the_quick_ranges_in_order(cleanup):
+	from nhk.api import operations_desk
+
+	path = frappe.get_app_path("nhk", "nhk", "report", "operations_orders", "operations_orders.js")
+	with open(path) as f:
+		script = f.read()
+	ranges = re.findall(r'value: "(\w*)", label: __\("([^"]+)"\)', script.split("const RANGES = [", 1)[1]
+		.split("];", 1)[0])
+	assert "options: RANGES," in script.split('fieldname: "date_range"', 1)[1].split("fieldname:", 1)[0]
+	assert ranges == [("", "All dates"), *operations_desk.RANGES, ("custom", "Custom")], ranges
+	for field in ("from_date", "to_date"):
+		assert 'fieldname: "%s"' % field in script, field
+
+
+def test_the_block_offers_the_quick_ranges_and_remembers_the_choice(cleanup):
+	from nhk.api import operations_desk
+
+	block = _shipped("Custom HTML Block")["Operations Orders"]
+	ranges = re.findall(r'\["(\w*)", __\("([^"]+)"\)\]', block["script"])
+	assert ranges == [("", "All dates"), *operations_desk.RANGES, ("custom", "Custom")], ranges
+	assert "nhk.api.operations_desk.date_range" in block["script"]
+	assert "localStorage" in block["script"]
+
+
+# --------------------------------------------------------------------------
+# loading fast (V3 ticket 39)
+# --------------------------------------------------------------------------
+
+#: Ticket 21's Sleep Studies rule as it was, to prove the new one finds the same orders.
+_OLD_SLEEP_STUDY = """select so.name from `tabSales Order` so
+	where so.docstatus = 1 and so.status not in %(finished)s
+	and exists(select 1 from `tabSales Order Item` soi
+		left join `tabItem Group` ig on ig.name = soi.item_group
+		where soi.parenttype = 'Sales Order' and soi.parent = so.name
+			and (soi.item_code = %(sleep_study_item)s
+				or (ig.lft >= %(sleep_lft)s and ig.lft < %(sleep_rgt)s)))"""
+
+
+def _old_sleep_studies():
+	from nhk.api import operations_desk
+	from nhk.nhk.report.sales_person_doctor_monthly.sales_person_doctor_monthly import (
+		SLEEP_STUDY_GROUP,
+		SLEEP_STUDY_SERVICE_ITEM,
+	)
+
+	sleep = frappe.db.get_value("Item Group", SLEEP_STUDY_GROUP, ["lft", "rgt"], as_dict=True)
+	assert sleep, "this site has no Item Group %s" % SLEEP_STUDY_GROUP
+	return set(frappe.db.sql_list(_OLD_SLEEP_STUDY, {"finished": operations_desk.FINISHED,
+		"sleep_study_item": SLEEP_STUDY_SERVICE_ITEM, "sleep_lft": sleep.lft, "sleep_rgt": sleep.rgt}))
+
+
+def _sleep_studies(user):
+	from nhk.api import operations_desk
+
+	return {r["name"] for r in _as(user, operations_desk.orders, "sleep_studies")}
+
+
+def test_sleep_studies_are_the_same_orders_as_ticket_21s_rule(cleanup):
+	"""By the service item, by the sleep study item group, or neither; and every real order on this site."""
+	from nhk.nhk.report.sales_person_doctor_monthly.sales_person_doctor_monthly import (
+		SLEEP_STUDY_GROUP,
+		SLEEP_STUDY_SERVICE_ITEM,
+	)
+
+	ops = _operations(cleanup)
+	user = _sales_users(1)[0]
+	by_item, by_group, neither = (_submit(cleanup, user) for _ in range(3))
+	for name in (by_item, by_group, neither):
+		_submitted(cleanup, name, "Active", order_type="Rental", end_date=add_days(today(), 400))
+	rows = {name: frappe.get_all("Sales Order Item", filters={"parent": name}, pluck="name", limit=1)[0]
+		for name in (by_item, by_group, neither)}
+	frappe.db.set_value("Sales Order Item", rows[by_item], "item_code", SLEEP_STUDY_SERVICE_ITEM,
+		update_modified=False)
+	frappe.db.set_value("Sales Order Item", rows[by_group], "item_group", SLEEP_STUDY_GROUP,
+		update_modified=False)
+	frappe.db.set_value("Sales Order Item", rows[neither], "item_group", "No Such Item Group",
+		update_modified=False)
+
+	old, new = _old_sleep_studies(), _sleep_studies(ops)
+	assert {by_item, by_group} <= new and neither not in new, new & {by_item, by_group, neither}
+	assert new == old, (sorted(old - new), sorted(new - old))
+	assert _counters(ops)["sleep_studies"]["count"] == len(old)
+
+
+def test_the_sleep_study_groups_are_the_group_and_every_group_under_it(cleanup):
+	from frappe.utils.nestedset import get_descendants_of
+
+	from nhk.api import operations_desk
+	from nhk.nhk.report.sales_person_doctor_monthly.sales_person_doctor_monthly import SLEEP_STUDY_GROUP
+
+	under = {SLEEP_STUDY_GROUP, *get_descendants_of("Item Group", SLEEP_STUDY_GROUP)}
+	assert set(operations_desk.sleep_study_groups()) == under
+
+
+def test_sleep_studies_gather_the_order_lines_once_not_per_order(cleanup):
+	"""MariaDB's plan for the Sleep Studies count: the sleep study lines are gathered once, not looked up
+	order by order through the lines' `parent` index (about 7 times the pages with every date)."""
+	from nhk.api import operations_desk
+
+	where, values = operations_desk._scope(operations_desk._stage("sleep_studies"), operations_desk._values(),
+		operations_desk.order_dates())
+	plan = frappe.db.sql("explain select count(*) from `tabSales Order` so where " + where, values,
+		as_dict=True)
+	lines = [p for p in plan if p["table"] == "soi"]
+	assert lines, plan
+	for line in lines:
+		assert line["key"] != "parent", plan
+		assert line["select_type"] not in ("PRIMARY", "DEPENDENT SUBQUERY"), plan
+
+
+def test_one_counter_can_be_asked_alone(cleanup):
+	from nhk.api import operations_desk
+
+	ops = _operations(cleanup)
+	every = _counters(ops)
+	for key in STAGE_KEYS:
+		alone = _as(ops, operations_desk.counters, stage=key, refresh=1)
+		assert alone == [every[key]], (key, alone)
+	try:
+		_as(ops, operations_desk.counters, stage="everything")
+	except frappe.ValidationError as exc:
+		assert "everything" in str(exc), exc
+	else:
+		raise AssertionError("an unknown stage was counted")
+
+
+def test_the_cards_come_with_the_dates_before_any_count(cleanup):
+	"""`date_range` names the cards (label, hint, link), so the block shows them while the counts load."""
+	from nhk.api import operations_desk
+
+	ops = _operations(cleanup)
+	for asked in ({}, {"date_range": "this_week"}, {"from_date": add_days(today(), -45), "to_date": today()}):
+		cards = _as(ops, operations_desk.date_range, **asked)["stages"]
+		counters = _dated_counters(ops, **asked)
+		assert [c["key"] for c in cards] == STAGE_KEYS
+		for card in cards:
+			assert "count" not in card, card
+			assert card == {k: v for k, v in counters[card["key"]].items() if k != "count"}, (card, asked)
+
+
+def test_counts_are_kept_for_60_seconds_and_refresh_counts_again(cleanup):
+	from nhk.api import operations_desk
+
+	assert operations_desk.CACHE_SECONDS == 60
+	ops = _operations(cleanup)
+	day = add_days(today(), -2)
+	counted = _counters(ops)["draft"]["count"]
+	dated = _dated_counters(ops, from_date=day, to_date=day)["draft"]["count"]
+	name = _submit(cleanup, _sales_users(1)[0])
+	frappe.db.set_value("Sales Order", name, "transaction_date", day, update_modified=False)
+
+	# Kept, by stage and by dates: the new draft is not counted yet.
+	assert _as(ops, operations_desk.counters, stage="draft")[0]["count"] == counted
+	assert _as(ops, operations_desk.counters, stage="draft", from_date=day, to_date=day)[0]["count"] == dated
+	assert _as(ops, operations_desk.counters, stage="draft", date_range="custom", from_date=day,
+		to_date=day)[0]["count"] == dated
+	# Refresh counts again, and keeps the new count.
+	assert _as(ops, operations_desk.counters, stage="draft", refresh=1)[0]["count"] == counted + 1
+	assert _as(ops, operations_desk.counters, stage="draft")[0]["count"] == counted + 1
+	assert _as(ops, operations_desk.counters, from_date=day, to_date=day, refresh=1)[0]["count"] == dated + 1
+
+	key = operations_desk._cache_key(operations_desk._stage("draft"), operations_desk.order_dates())
+	ttl = frappe.cache.ttl(frappe.cache.make_key(key))
+	assert 0 < ttl <= 60, ttl
+
+
+def test_the_block_shows_the_cards_first_and_counts_each_on_its_own(cleanup):
+	block = _shipped("Custom HTML Block")["Operations Orders"]["script"]
+	# One call per counter, each filling its own card; Refresh asks for fresh counts.
+	assert "nhk.api.operations_desk.counters" in block and "args: { ...args, stage, refresh" in block, block
+	assert "refresh" in block
+	assert ".stages" in block
 
 
 # --------------------------------------------------------------------------

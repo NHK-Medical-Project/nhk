@@ -81,11 +81,13 @@ doctype_list_js = {"Task": "public/js/task_list.js"}
 # A fresh install marks every patch done without running it, so the seed of the
 # five Request types (V3 ticket 09), Operations' rights on Task (ticket 10) and the
 # Urgent check on Urgent call (ticket 15) run here too, the Urgent check after the
-# seed. Each is safe to run twice.
+# seed, and the Draft Orders page's index on Sales Order (ticket 40). Each is safe
+# to run twice.
 after_install = [
 	"nhk.patches.v3_0.seed_request_types.execute",
 	"nhk.patches.v3_0.task_permissions_for_operations.execute",
 	"nhk.patches.v3_0.mark_urgent_call_urgent.execute",
+	"nhk.patches.v3_0.index_draft_sales_orders.execute",
 ]
 
 # Uninstallation

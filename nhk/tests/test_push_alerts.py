@@ -53,10 +53,13 @@ def _other_sales_user(user):
 
 
 def _admins_with_devices():
-	"""Every enabled NHK Admin login with at least one enabled device, read without the code under test."""
+	"""Every enabled NHK Admin login with at least one enabled device and not a Sales Person (exactly one enabled,
+	non-group Sales Person behind its Employee; V3 ticket 35), read without the code under test."""
 	admins = frappe.db.sql(
 		"""select distinct hr.parent from `tabHas Role` hr join `tabUser` u on u.name = hr.parent
-		where hr.parenttype = 'User' and hr.role = 'NHK Admin' and u.enabled = 1""",
+		where hr.parenttype = 'User' and hr.role = 'NHK Admin' and u.enabled = 1
+			and (select count(*) from `tabSales Person` sp join `tabEmployee` e on e.name = sp.employee
+				where e.user_id = u.name and sp.enabled = 1 and sp.is_group = 0) != 1""",
 		pluck=True,
 	)
 	with_device = set()

@@ -112,6 +112,37 @@ def test_only_the_office_sees_the_day(cleanup):
 	raise AssertionError("a technician read the office's day")
 
 
+def test_each_rows_payment_status_reads_its_orders_payments_through_an_index(cleanup):
+	"""V3 ticket 40: a row's Payment Status reads the order's Payment Entries and Journal Entries by their
+	`sales_order_id` (`get_sales_order_details`), twice per order of the day. Without an index each read went
+	through every entry: 1.2 s of a 2.1 s busy day on nhk-test.local (70 orders, 21,768 Payment Entries)."""
+	from nhk.custom_script import get_sales_order_details
+
+	for doctype in ("Payment Entry", "Journal Entry"):
+		assert frappe.get_meta(doctype).get_field("sales_order_id").search_index, doctype
+		assert frappe.db.get_column_index("tab" + doctype, "sales_order_id", unique=False), doctype
+
+	order = _order()
+	sql, asked = frappe.db.sql, []
+
+	def recording(query, values=(), *args, **kwargs):
+		if "where sales_order_id" in " ".join(str(query).split()).lower():
+			asked.append((query, values))
+		return sql(query, values, *args, **kwargs)
+
+	frappe.db.sql = recording
+	try:
+		get_sales_order_details(order)
+	finally:
+		frappe.db.sql = sql
+	tables = set()
+	for query, values in asked:
+		for p in frappe.db.sql("explain " + query, values, as_dict=True):
+			tables.add(p["table"])
+			assert p["type"] == "ref" and p["key"], p
+	assert tables == {"tabPayment Entry", "tabJournal Entry"}, tables
+
+
 if __name__ == "__main__":
 	import harness
 	raise SystemExit(harness.run(sys.modules[__name__]))

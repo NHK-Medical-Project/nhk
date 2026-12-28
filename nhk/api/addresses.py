@@ -38,14 +38,25 @@ def for_order(sales_order, area=None, customer=None):
 	row = frappe._dict()
 	if sales_order:
 		row = frappe.db.get_value(
-			"Sales Order", sales_order,
-			["permanent_address_link", "permanent_address", "delivery_address", "customer"],
+			"Sales Order",
+			sales_order,
+			[
+				"permanent_address_link",
+				"permanent_address",
+				"delivery_address",
+				"custom_of_gps_location",
+				"customer",
+			],
 			as_dict=True,
 		) or frappe._dict()
 
 	shown = text_of(row, area)
 	link = MAPS_URL.search(cstr(row.permanent_address))
 	map_url = link.group(0).rstrip(".,)") if link else _coordinates_url(customer or row.customer)
+	if not map_url:
+		gps_link = MAPS_URL.search(cstr(row.get("custom_of_gps_location")))
+		if gps_link:
+			map_url = gps_link.group(0).rstrip(".,)")
 	if not map_url and shown:
 		map_url = "https://www.google.com/maps/search/?" + urlencode({"api": 1, "query": shown.replace("\n", ", ")})
 	return {"address": shown, "map_url": map_url or ""}
