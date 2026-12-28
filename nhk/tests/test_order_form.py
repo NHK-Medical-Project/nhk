@@ -249,6 +249,76 @@ def test_a_sleep_study_request_stores_the_sleep_study_answers(cleanup):
 	assert frappe.db.get_value("Sales Order", other["name"], "custom_of_gender") == "Transgender"
 
 
+def _tax_rows(rows):
+	return [(r.charge_type, r.account_head, r.rate) for r in rows]
+
+
+def _item_taxed_at(template):
+	"""An Item whose new row in the desk gets `template`; NHK's GST Items allow Non-GST as well."""
+	return frappe.db.sql(
+		"""
+		select i.name from `tabItem` i join `tabItem Tax` t on t.parent = i.name and t.parenttype = 'Item'
+		where i.disabled = 0 and i.is_sales_item = 1 and i.has_variants = 0 and i.has_serial_no = 0
+			and i.name != %s and t.idx = 1 and t.item_tax_template = %s
+		order by i.name limit 1
+		""",
+		(_order_form.PLACEHOLDER_ITEM, template),
+		pluck=True,
+	)[0]
+
+
+def _save_in_the_desk(so):
+	from frappe.desk.form.save import savedocs
+
+	# The office links the Referrer before anything else; it is mandatory.
+	so.custom_referrer = so.custom_referrer or frappe.db.get_value(_order_form.REFERRER, {}, "name")
+	savedocs(frappe.as_json(so.as_dict()), "Save")
+	return frappe.get_doc("Sales Order", so.name)
+
+
+def _add_in_the_desk(so, item_code, rate):
+	"""Add a row for `item_code` as the desk's form does: its details, the Item Tax Template too, come from
+	`get_item_details`."""
+	from erpnext.stock.get_item_details import get_item_details
+
+	details = get_item_details({"item_code": item_code, "company": so.company, "customer": so.customer,
+		"doctype": "Sales Order", "currency": so.currency, "conversion_rate": 1, "price_list": so.selling_price_list,
+		"price_list_currency": so.currency, "plc_conversion_rate": 1, "transaction_date": str(so.transaction_date),
+		"tax_category": so.tax_category, "qty": 1})
+	so.append("items", {"item_code": item_code, "qty": 1, "rate": rate, "delivery_date": so.delivery_date,
+		**{f: details.get(f) for f in ("item_name", "description", "uom", "stock_uom", "conversion_factor",
+			"item_tax_template", "item_tax_rate")}})
+
+
+def test_a_form_order_has_the_taxes_of_an_order_made_in_the_desk(cleanup):
+	"""SAL-ORD-2026-16117 (ESS T-0008158): with no tax rows on the draft, the office's GST items were billed
+	without GST."""
+	from erpnext.controllers.accounts_controller import get_default_taxes_and_charges
+
+	name = _submit(cleanup, _sales_users(1)[0], kind="Purchase", rent=[], purchase=["Auto CPAP"])
+	so = frappe.get_doc("Sales Order", name)
+	# What the desk's form asks the server for on a new order.
+	desk = get_default_taxes_and_charges("Sales Taxes and Charges Template", company=so.company)
+	assert desk["taxes_and_charges"], "the snapshot needs a default Sales Taxes and Charges Template"
+	assert so.taxes_and_charges == desk["taxes_and_charges"], so.taxes_and_charges
+	assert _tax_rows(so.taxes) == _tax_rows(frappe._dict(r) for r in desk["taxes"]), _tax_rows(so.taxes)
+	assert so.grand_total == 0, "a request has no amount yet"
+
+	# The office removes the request and adds a GST Item: its GST is added, once, however often it is saved.
+	so.items = []
+	_add_in_the_desk(so, _item_taxed_at("GST 5% - INR"), 18571.43)
+	for _save in range(2):
+		so = _save_in_the_desk(so)
+		assert (so.net_total, so.total_taxes_and_charges, so.rounded_total) == (18571.43, 928.58, 19500), (
+			so.items[0].item_tax_template, so.net_total, so.total_taxes_and_charges, so.rounded_total)
+		assert len(so.taxes) == len(desk["taxes"]), _tax_rows(so.taxes)
+
+	# A Non-GST Item adds none, though the template's own rates are not zero.
+	_add_in_the_desk(so, _item_taxed_at("Non-GST - INR"), 1000)
+	so = _save_in_the_desk(so)
+	assert (so.net_total, so.total_taxes_and_charges) == (19571.43, 928.58), (so.net_total, so.total_taxes_and_charges)
+
+
 def test_purchase_titration_and_nursing_each_book_their_request(cleanup):
 	user = _sales_users(1)[0]
 	cases = {

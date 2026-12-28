@@ -267,6 +267,9 @@ def _new_draft(sales_person, customer, answers, delivery_date, fields):
 	for description in _placeholder_rows(order.order_type, requested):
 		order.append("items", {"item_code": PLACEHOLDER_ITEM, "qty": 1, "rate": 0, "description": description,
 			"delivery_date": order.delivery_date})
+	# The company's default tax template and its rows, which the desk's form fills in the browser. Without the
+	# rows the GST Items the office adds later are billed without GST (ESS T-0008158).
+	order.set_taxes()
 
 	# The caller has checked who asks; neither a form's guest nor a Sales Person
 	# holds rights on Sales Order. The Referrer is mandatory but confidential to
