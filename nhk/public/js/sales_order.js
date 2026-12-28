@@ -849,6 +849,46 @@ frappe.ui.form.on("Sales Order", {
 	},
 });
 
+// The order form's request row (`nhk.api.order_form.PLACEHOLDER_ITEM`) takes the tax of the Item the office
+// changes it into (ESS T-0008158). ERPNext keeps a row's Item Tax Template when the new Item allows it too, and
+// every NHK Item allows Non-GST, the request's template: the device was billed without GST. These handlers run
+// before ERPNext's own `item_code`, which asks the server for the template; with none on the row it gets the
+// Item's own, as a new row does. Only the change away from the request does this, so a template the office
+// chooses afterwards is kept.
+nhk.order_form_request = {
+	ITEM: "ORDER FORM REQUEST",
+
+	// Row name -> whether it still waits for its device. `item_code` already holds the new Item when its handler
+	// runs, so the request rows are noted beforehand.
+	note(frm) {
+		frm.nhk_request_rows = new Map(
+			(frm.doc.items || []).filter((row) => row.item_code === this.ITEM).map((row) => [row.name, true])
+		);
+	},
+
+	item_changed(frm, row) {
+		const requests = (frm.nhk_request_rows = frm.nhk_request_rows || new Map());
+		if (row.item_code === this.ITEM) {
+			requests.set(row.name, true);
+		} else if (!row.item_code) {
+			// A device that is not Available is emptied again by the site's Client Script: the row still waits.
+			if (requests.has(row.name)) requests.set(row.name, true);
+		} else if (requests.get(row.name)) {
+			requests.set(row.name, false);
+			row.item_tax_template = null;
+			row.item_tax_rate = null;
+		}
+	},
+};
+
+frappe.ui.form.on("Sales Order", {
+	refresh: (frm) => nhk.order_form_request.note(frm),
+});
+
+frappe.ui.form.on("Sales Order Item", {
+	item_code: (frm, cdt, cdn) => nhk.order_form_request.item_changed(frm, frappe.get_doc(cdt, cdn)),
+});
+
 frappe.ui.form.on("Sales Order", {
 	// `setup` runs once per form, after ERPNext's script has built `frm.cscript`
 	// (frappe/public/js/frappe/form/script_manager.js: the doctype JS is
