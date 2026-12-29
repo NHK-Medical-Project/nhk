@@ -90,15 +90,27 @@ def _refuse(message, short, exc):
 #: that order's.
 DEVICE_OUT = ("Ready for Delivery", "DISPATCHED", "Active", "Ready for Pickup", "Picked Up")
 
+#: Order statuses that no longer hold their devices, whatever the rows say.
+#: Rows on these orders were often left Active (SAL-ORD-2026-08388 kept its row
+#: Active after it was cancelled), so the order status decides.
+CLOSED = ("Rental SO Completed", "Submitted to Office", "RENEWED", "Completed", "Closed", "Cancelled")
+
+#: `Sales Order Item.child_status` of a row that is finished with its device.
+ROW_DONE = ("Submitted to Office", "Renewed", "Cancelled", "Closed", "Item Replaced",
+	"Rental SO Completed", "SO Completed")
+
 
 class DeviceOnAnotherOrder(frappe.ValidationError):
 	"""The device is still out on a different rental."""
 
 
 def device_out_elsewhere(item_code, sales_order):
-	"""The other submitted order that has `item_code` out, if any.
+	"""The other open submitted order that has `item_code` out, if any.
 
-	An order in the same rental (`master_order_id`: the order it renewed, or its
+	A finished order (`CLOSED`) has nothing out, whatever its rows say: on
+	2026-12-14 a device in stock was refused because SAL-ORD-2026-04153,
+	Submitted to Office since June, still had its row Active
+	(`.scratch/stale-device-rows`). An order in the same rental (`master_order_id`: the order it renewed, or its
 	renewal) is not "elsewhere".
 	"""
 	master = frappe.db.get_value("Sales Order", sales_order, "master_order_id") or sales_order
@@ -108,12 +120,47 @@ def device_out_elsewhere(item_code, sales_order):
 		from `tabSales Order Item` soi join `tabSales Order` so on so.name = soi.parent
 		where soi.item_code = %s and so.docstatus = 1 and so.name != %s
 		  and coalesce(so.master_order_id, so.name) != %s and soi.child_status in %s
+		  and so.status not in %s
 		order by so.creation desc limit 1
 		""",
-		(item_code, sales_order, master, DEVICE_OUT),
+		(item_code, sales_order, master, DEVICE_OUT, CLOSED),
 		as_dict=True,
 	)
 	return out[0] if out else None
+
+
+def holder_of(item_code, other_than=None, but_visit=None):
+	"""What still holds `item_code`: an open submitted order, or an open Replacement
+	visit on one that has it reserved. None when nothing does, so it may be freed.
+
+	Wider than `device_out_elsewhere`: a rental that is only booked or approved
+	holds its device too. `other_than` is an order and `but_visit` a visit to leave
+	out, the one letting go. Returns the order's `name` and `customer_name`, how it
+	holds the device (`child_status`), and the `visit`, if it is one.
+	"""
+	held = frappe.db.sql(
+		"""
+		select so.name, so.customer_name, soi.child_status, null as visit
+		from `tabSales Order Item` soi join `tabSales Order` so on so.name = soi.parent
+		where soi.item_code = %(item)s and so.name != %(other)s and so.docstatus = 1 and so.status not in %(closed)s
+		  and (soi.child_status in %(out)s
+			or (so.order_type = 'Rental' and coalesce(soi.child_status, '') not in %(done)s))
+		order by soi.child_status in %(out)s desc, so.creation desc limit 1
+		""",
+		{"item": item_code, "other": other_than or "", "closed": CLOSED, "out": DEVICE_OUT, "done": ROW_DONE},
+		as_dict=True,
+	) or frappe.db.sql(
+		"""
+		select so.name, so.customer_name, 'Reserved' as child_status, v.name as visit
+		from `tabTechnician Visit Entry` v join `tabSales Order` so on so.name = v.sales_order_id
+		where v.type = 'Replacement' and v.status = 'Assigned' and v.new_item = %(item)s
+		  and v.name != %(visit)s and so.name != %(other)s and so.docstatus = 1 and so.status not in %(closed)s
+		order by v.creation desc limit 1
+		""",
+		{"item": item_code, "other": other_than or "", "visit": but_visit or "", "closed": CLOSED},
+		as_dict=True,
+	)
+	return held[0] if held else None
 
 
 def refuse_taking_a_device_from_an_open_order(doc, method=None):
@@ -129,7 +176,7 @@ def refuse_taking_a_device_from_an_open_order(doc, method=None):
 
 	A renewal moves the device from the old order to the new one, and cancelling
 	the renewal moves it back; both orders share a `master_order_id`, so that
-	move is allowed.
+	move is allowed. A finished order (`CLOSED`) does not hold the device.
 	"""
 	before = doc.get_doc_before_save()
 	old, new = (before.get("custom_sales_order_id") if before else None), doc.get("custom_sales_order_id")
@@ -142,9 +189,10 @@ def refuse_taking_a_device_from_an_open_order(doc, method=None):
 		select so.customer_name, so.master_order_id, soi.child_status
 		from `tabSales Order Item` soi join `tabSales Order` so on so.name = soi.parent
 		where so.name = %s and so.docstatus = 1 and soi.item_code = %s and soi.child_status in %s
+		  and so.status not in %s
 		limit 1
 		""",
-		(old, doc.name, DEVICE_OUT),
+		(old, doc.name, DEVICE_OUT, CLOSED),
 		as_dict=True,
 	)
 	if not out:

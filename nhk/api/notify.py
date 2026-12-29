@@ -583,6 +583,30 @@ def tell_office_about(visit, subject):
 	))
 
 
+def tell_office_replacement_cancelled(visit, subject):
+	"""Tell the office that a Replacement visit was cancelled because its order was
+	renewed, closed or cancelled (`nhk.api.order_closing`): whoever assigned it, and
+	the NHK Admins, since the patient may still need the replacement booked again.
+	Whoever finished the order is told on screen instead. After commit, as
+	`tell_office`."""
+	if frappe.flags.nhk_mute_notifications:
+		return
+	frappe.db.after_commit.add(functools.partial(
+		_tell_office_replacement_cancelled, visit.name, subject, frappe.session.user
+	))
+
+
+def _tell_office_replacement_cancelled(visit_name, subject, by):
+	try:
+		visit = frappe.db.get_value(
+			VISIT, visit_name, ["name", "sales_order_id", "assigned_by", "owner"], as_dict=True)
+		for to in dict.fromkeys([visit.assigned_by or visit.owner, *_nhk_admins()]):
+			if to and to not in (by, "Guest"):
+				_office_alert(to, subject, visit, "Cancelled", None)
+	except Exception:
+		frappe.log_error(title="Office alert failed", message=frappe.get_traceback())
+
+
 def _tell_office_about(visit_name, subject, technician_user):
 	try:
 		visit = frappe.db.get_value(

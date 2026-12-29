@@ -9,9 +9,9 @@ $(document).on("app_ready", function () {
 		frappe.show_alert(
 			{
 				message: frappe.utils.escape_html(data.message || ""),
-				indicator: rejected ? "red" : "green",
+				indicator: rejected ? "red" : data.response === "Cancelled" ? "orange" : "green",
 			},
-			rejected ? 15 : 8
+			rejected || data.response === "Cancelled" ? 15 : 8
 		);
 
 		// Someone looking at that order sees the visit table catch up.

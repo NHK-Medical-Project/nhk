@@ -146,6 +146,31 @@ def test_a_device_swapped_in_on_the_renewal_moves_to_the_previous_order(cleanup)
 		_drop_trail(cleanup, since, (renewal, prev, old, new))
 
 
+def test_a_device_another_renewal_has_out_is_not_handed_back(cleanup):
+	"""SAL-ORD-2026-04153, renewed five times: cancelling 05340 made it Active again while 05341 had the device."""
+	renewal, prev, device = _renewal()
+	other = frappe.db.get_value("Sales Order", {
+		"docstatus": 1, "order_type": "Rental", "status": "Submitted to Office", "name": ("not in", (renewal, prev))}, "name")
+	since = _snapshot(cleanup, (renewal, prev, other), (device,))
+	for field in ("master_order_id", "previous_order_id"):
+		cleanup.restore("Sales Order", other, field)
+	master = frappe.db.get_value("Sales Order", renewal, "master_order_id")
+	frappe.db.set_value("Sales Order", other, {
+		"status": "Active", "master_order_id": master, "previous_order_id": prev}, update_modified=False)
+	row = frappe.get_all("Sales Order Item", filters={"parent": other}, pluck="name", limit=1)[0]
+	frappe.db.set_value("Sales Order Item", row, {"item_code": device, "child_status": "Active"}, update_modified=False)
+	before = _row(prev)
+
+	try:
+		hand_back_to_previous_order(frappe.get_doc("Sales Order", renewal))
+		assert frappe.db.get_value("Sales Order", prev, "status") == "RENEWED"
+		assert _row(prev) == before, _row(prev)
+		got = _device(device)
+		assert (got.status, got.custom_sales_order_id) == ("Rented Out", other), got
+	finally:
+		_drop_trail(cleanup, since, (renewal, prev, device))
+
+
 def test_a_device_swapped_out_and_back_is_followed_to_where_it_came_in(cleanup):
 	"""SAL-ORD-2026-08388 swapped the monitor out on 07-30 and back in on 08-02."""
 	if not frappe.db.exists("Item", "Mindray Monitor - 1702"):

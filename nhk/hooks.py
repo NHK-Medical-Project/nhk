@@ -13,7 +13,7 @@ app_license = "mit"
 # app_include_css = "/assets/nhk/css/nhk.css"
 # Desk-wide: the pop-up when a technician accepts or rejects a job the user
 # assigned (nhk.api.notify.tell_office). Served from nhk/public, no build step.
-app_include_js = "/assets/nhk/js/nhk_desk.js?v=3"
+app_include_js = "/assets/nhk/js/nhk_desk.js?v=4"
 
 # include js, css files in header of web template
 # web_include_css = "/assets/nhk/css/nhk.css"
@@ -173,9 +173,15 @@ doc_events = {
 	# The order's DELIVERED / Submitted To Office close their visits in the
 	# core with `db.set_value`; this records the completion time on them.
 	"Sales Order": {
-		"on_update_after_submit": "nhk.api.visits.stamp_visits_closed_by_the_order",
+		"on_update_after_submit": [
+			"nhk.api.visits.stamp_visits_closed_by_the_order",
+			"nhk.api.order_closing.tidy_finished_order",
+		],
 		# A renewal of an order the form marked as a possible duplicate is not marked.
-		"before_insert": "nhk.api.order_form.renewal_drops_possible_duplicate",
+		"before_insert": [
+			"nhk.api.order_form.renewal_drops_possible_duplicate",
+			"nhk.api.order_closing.copied_rows_start_again",
+		],
 		# A draft from the public order form books its products against a
 		# placeholder Item; the office must swap in the real Items first.
 		"before_submit": [
@@ -195,7 +201,10 @@ doc_events = {
 		"on_submit": "nhk.api.notify.on_order_submit",
 		# After the fork's own: a device still linked to the cancelled order,
 		# and out nowhere else, goes back to Available.
-		"on_cancel": "nhk.api.renewal_cancel.release_devices_left_on_cancelled_order",
+		"on_cancel": [
+			"nhk.api.renewal_cancel.release_devices_left_on_cancelled_order",
+			"nhk.api.order_closing.tidy_cancelled_order",
+		],
 	},
 	# A rental device may not be moved onto one order while another still has it
 	# out ("Back To Pickup" did exactly that).
