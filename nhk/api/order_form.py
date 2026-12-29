@@ -45,13 +45,15 @@ Logged in, a sales person follows their orders through the Sales Person API
 from this module in V3.
 """
 
+import re
 import secrets
+import unicodedata
 
 import frappe
 from frappe import _
 from frappe.email.email_body import get_email, get_message_id
 from frappe.rate_limiter import rate_limit
-from frappe.utils import add_to_date, cstr, get_url, getdate, now_datetime, today
+from frappe.utils import add_to_date, cstr, formatdate, get_url, getdate, now_datetime, today
 from frappe.utils.data import get_host_name_from_request
 
 from nhk.api import notify
@@ -118,6 +120,8 @@ SUBMITS_PER_HOUR = 30
 REPEAT_HOURS = 24
 #: The office's numbers, as the form's header gives them.
 SUPPORT_NUMBERS = "8884880013 or 8884880024"
+#: A phone number the form takes (V3 ticket 44): any number of digits, an optional leading `+`.
+PHONE_NUMBER_PATTERN = re.compile(r"\+?[0-9]+")
 
 #: The Sales Order check set when the form made a new Customer on a mobile another one already has.
 POSSIBLE_DUPLICATE = "custom_possible_duplicate"
@@ -409,9 +413,6 @@ def referrer_values(doctor, order=None):
 # the office's copy (user, 2026-10-26)
 # ---------------------------------------------------------------------------
 
-#: Order Type → the print format the office's other order mails attach (ERPNext fork).
-PRINT_FORMATS = {"Sales": "Nhk Sales Order"}
-DEFAULT_PRINT_FORMAT = "Nhk Rental Order"
 #: Formatted for reading; every other answer goes in as typed, escaped.
 DATE_TYPES = ("Date", "Time", "Datetime")
 
@@ -426,7 +427,9 @@ def email_copy(name):
 
 	Recipients are *Sales Order Email Notification CC* (enabled Users only), sent
 	from its *Email Account* (else the default outgoing one). The body holds every
-	answer; the order's print is attached as a PDF.
+	answer, so nothing is attached: no PDF of the order (owner, 19 Dec, V3 ticket 42). The subject is the
+	patient and "Order" or "Sleep Study" (`_copy_title`, V3 ticket 37); the order number is only in the link to
+	the order.
 
 	**One mail, everyone in To, one SMTP send** (user, 2026-11-20). Not the Email
 	Queue: it sends a multi-recipient mail as one SMTP send per recipient, all with
@@ -441,16 +444,16 @@ def email_copy(name):
 	if not recipients:
 		return
 
-	# The form is public, so the job runs as the guest who filled it; printing needs a reader.
+	# The form is public, so the job runs as the guest who filled it; the order is read and noted as Administrator.
 	frappe.set_user("Administrator")
 	order = frappe.get_doc(ORDER, name)
 	account = _email_account(settings)
+	title = _copy_title(order)
 	mail = get_email(
 		recipients,
 		sender=account.default_sender,
-		subject=_("Order form {0}: {1} for {2}").format(order.name, order.custom_of_kind, order.custom_of_patient_name),
+		subject=title,
 		msg=_copy_body(order),
-		attachments=_copy_pdf(order),
 		email_account=account,
 		expose_recipients="header",
 	)
@@ -477,12 +480,36 @@ def _smtp_send(account, recipients, message):
 		server.quit()
 
 
+def _copy_title(order):
+	"""The copy's subject: the patient, then "Sleep Study" or "Order" (V3 ticket 37).
+
+	The client files these mails under Gmail labels on those two words. With form answers, the form's test
+	decides: Sleep Study Test (the Sleep Study Form, or Diagnostic Study → Sleep Study Test; an order raised in
+	the app with `draft_from_order` stores the same answers) is a Sleep Study, every other request (Rent,
+	Purchase, Titration / CPAP Trial, Nursing / Caretaker, ABPM, Holter) an Order, even once the office has
+	submitted it. Without, the rule the app's order labels and the Draft Orders tabs use
+	(`nhk.api.revenue.kinds_of`): a sleep study item makes it a Sleep Study. The order number is not in it.
+	Words are not translated: the labels match them as written.
+	"""
+	if order.custom_of_kind:
+		sleep_study = order.custom_of_test == SLEEP_STUDY
+	else:
+		from nhk.api.revenue import kinds_of
+		from nhk.nhk.report.sales_person_doctor_monthly import sales_person_doctor_monthly as report
+
+		sleep_study = kinds_of([order.name])[order.name] == report.SLEEP_STUDY
+	kind = "Sleep Study" if sleep_study else "Order"
+	patient = " ".join(cstr(order.custom_of_patient_name or order.customer_name).split())
+	return f"{patient} {kind}" if patient else kind
+
+
 def _copy_body(order):
-	"""Every answer of the *Order Form* tab, in the tab's order, escaped: the form is public."""
+	"""Every answer of the *Order Form* tab, in the tab's order, escaped: the form is public. No order number
+	(V3 ticket 37); the link to the order carries it."""
 	from frappe.utils import escape_html
 	from frappe.utils.formatters import format_value
 
-	rows = [(_("Order"), order.name), (_("Sales Person"), order.sales_person)]
+	rows = [(_("Sales Person"), order.sales_person)]
 	for df in order.meta.fields:
 		value = order.get(df.fieldname)
 		if df.fieldname.startswith("custom_of_") and df.fieldtype not in frappe.model.no_value_fields and value:
@@ -496,22 +523,6 @@ def _copy_body(order):
 	return (f"<p>{_('A new order came in through the order form.')}</p>"
 		f"<table border='1' cellpadding='5' cellspacing='0'>{cells}</table>"
 		f"<p><a href='{link}'>{_('Open the order')}</a></p>")
-
-
-def _copy_pdf(order):
-	"""The order's print as a PDF: NHK's format, else Standard, else none (the body holds every answer).
-
-	The Rental format needs the rental period, which the office sets after the draft.
-	"""
-	for print_format in (PRINT_FORMATS.get(order.order_type, DEFAULT_PRINT_FORMAT), "Standard"):
-		try:
-			pdf = frappe.get_print(ORDER, order.name, print_format, doc=order, as_pdf=True, no_letterhead=1)
-		except Exception:
-			continue
-		return [{"fname": f"{order.name}.pdf", "fcontent": pdf}]
-	frappe.log_error(title="Order form copy: print failed", message=frappe.get_traceback(),
-		reference_doctype=ORDER, reference_name=order.name)
-	return []
 
 
 def _read(form):
@@ -672,17 +683,37 @@ def _gender(value, other):
 	return value
 
 
+def _clean_phone(value):
+	"""Strip invisible format/control marks, spaces, dashes, parens and dots (V3 ticket 46)."""
+	return "".join(
+		c for c in cstr(value).replace("\uff0b", "+")
+		if not c.isspace()
+		and unicodedata.category(c) not in ("Cf", "Cc", "Pd")
+		and c not in "()\u2212."
+	)
+
+
 def _mobile(value, label, required=False):
-	digits = "".join(c for c in cstr(value) if c.isdigit())
-	if not digits:
+	"""A phone number as stored: digits with an optional leading `+` (V3 tickets 44, 46).
+
+	The only rule is that it is a number, so Indian and international numbers both go in:
+	no length, no first digit. Invisible copy-paste marks (WhatsApp/Contacts bidi marks),
+	spaces, dashes, parentheses and dots are dropped. An Indian number with its country code
+	(`+91 98450 12345`, `919845012345`) is stored as its 10 digits, so the patient match and
+	the repeat check find it whichever way it was typed.
+	"""
+	number = _clean_phone(value)
+	if not number:
 		if required:
 			frappe.throw(_("{0} is required.").format(label))
 		return ""
+	if not PHONE_NUMBER_PATTERN.fullmatch(number):
+		frappe.throw(_("{0}: enter digits only, with a + in front for an international number.")
+			.format(label))
+	digits = number.lstrip("+")
 	if len(digits) == 12 and digits.startswith("91"):
-		digits = digits[2:]
-	if len(digits) != 10:
-		frappe.throw(_("{0}: enter a 10-digit mobile number.").format(label))
-	return digits
+		return digits[2:]
+	return number
 
 
 def _email(value):
@@ -753,10 +784,11 @@ def _customer_for(a):
 		"""
 		select name, customer_name, delivery_address, permanent_address, alternate_mobile_no
 		from `tabCustomer`
-		where disabled = 0 and replace(replace(mobile_number, ' ', ''), '+91', '') = %s
+		where disabled = 0 and replace(replace(mobile_number, ' ', ''), '-', '') in (%(mobile)s, %(with_code)s)
 		order by modified desc
 		""",
-		a.mobile,
+		# As `_mobile` stores it; a desk-typed Indian number may carry +91 and spaces (V3 ticket 44).
+		{"mobile": a.mobile, "with_code": "+91" + a.mobile},
 		as_dict=True,
 	)
 	patient = _name_key(a.patient_name)
@@ -804,3 +836,47 @@ def refuse_placeholder_on_submit(doc, method=None):
 	if rows:
 		frappe.throw(_("Replace the order form request in row {0} with the actual item before submitting.").format(
 			", ".join(str(i) for i in rows)))
+
+
+def form_answers(doc):
+	"""The order form's answered questions (`custom_of_<question>`), formatted for display.
+
+	Dates and times read as a person writes them, blank answers are left out
+	(so a desk-created order with no form answers returns `{}`), and the sleep
+	study's own questions (`SLEEP_STUDY_ANSWERS`) appear only when
+	`custom_of_test == SLEEP_STUDY` (V3 ticket 18 / V3 ticket 48).
+	"""
+	if not doc:
+		return {}
+	sleep_study = doc.get("custom_of_test") == SLEEP_STUDY
+	answers = {}
+	for f in doc.meta.fields:
+		if not f.fieldname.startswith("custom_of_") or f.fieldtype in (
+			"Section Break",
+			"Column Break",
+			"Tab Break",
+		):
+			continue
+		question = f.fieldname[len("custom_of_") :]
+		if question in SLEEP_STUDY_ANSWERS and not sleep_study:
+			continue
+		val = _readable_answer(doc.get(f.fieldname), f.fieldtype)
+		if val is None:
+			continue
+		if isinstance(val, str):
+			val = val.strip()
+			if not val:
+				continue
+		answers[question] = val
+	return answers
+
+
+def _readable_answer(value, fieldtype):
+	"""A Time as `6:30 AM`, a Date in the site's date format; anything else as stored."""
+	if value in (None, "") or (isinstance(value, str) and not value.strip()):
+		return None
+	if fieldtype == "Time":
+		return frappe.utils.get_time(value).strftime("%I:%M %p").lstrip("0")
+	if fieldtype == "Date":
+		return formatdate(value)
+	return value

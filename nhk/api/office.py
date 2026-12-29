@@ -27,6 +27,7 @@ Gated on `share` on Technician Visit Entry, the permission that already means
 import frappe
 from frappe.utils import add_days, flt, getdate, today
 
+from nhk.api.pickup import READY_FOR_PICKUP
 from nhk.api.staff import _DONE_IN_MONTH, _OPEN_FOR_MONTH
 from nhk.api.visits import _describe
 
@@ -139,27 +140,54 @@ def _collected(visit_names):
 # pickups: the Technician Visits block's pickup tabs
 # ---------------------------------------------------------------------------
 
-#: The block's tabs, in the order a rental moves through them.
+#: The block's tabs.
 #:
-#: * **With Patient** -- delivered, the order `Active`, no pickup arranged yet.
+#: * **With Patient** -- every order on To Assign or Assigned: each order
+#:   marked `Ready for Pickup`, assigned or not (V3 ticket 38, owner 18 Dec).
+#:   A rental still `Active` that nobody marked Ready for Pickup is on no tab.
 #: * **To Assign** -- the order is `Ready for Pickup` but nobody has the pickup:
 #:   the technician left it to the office (`nhk.api.pickup.ready_for_pickup`),
 #:   or the pickup technician rejected it.
 #: * **Assigned** -- a technician has the pickup and has not done it yet.
+#:
+#: A row's `group` is its own tab, To Assign or Assigned (`pickup_group`).
 PICKUP_GROUPS = ("With Patient", "To Assign", "Assigned")
+WITH_PATIENT = PICKUP_GROUPS[0]
+
+#: Whether a rental out with a patient `so` is on a tab, in SQL: `pickup_group` is not None, marked Ready for
+#: Pickup or its pickup out (the open Pickup visit of `_open_pickups`); change the three together. The boards
+#: ask it before looking up each order's latest delivery, so they read only the orders they show (V3 ticket
+#: 40); they read every Active rental and dropped 422 of 423 on nhk-test.local (19 Dec).
+ON_A_PICKUP_TAB = f"""(so.status = '{READY_FOR_PICKUP}' or so.name in (
+	select p.sales_order_id from `tabTechnician Visit Entry` p
+	where p.type = 'Pickup' and p.status = 'Assigned'))"""
+
+
+def pickup_group(order_status, pickup):
+	"""The tab of an order's own pickup -- To Assign or Assigned -- or None if
+	it is on no tab: nobody marked it Ready for Pickup and no pickup is out.
+
+	`pickup` is its open Pickup visit (`_open_pickups`), if any. Shared with the
+	phone's Pickups board (`nhk.api.ops.pickups`).
+	"""
+	from nhk.api.pickup import READY_FOR_PICKUP
+
+	if not pickup:
+		return "To Assign" if order_status == READY_FOR_PICKUP else None
+	return "To Assign" if pickup.technician_response == "Rejected" else "Assigned"
 
 
 @frappe.whitelist()
 def pickups():
-	"""Every rental still out with a patient, whatever its category, by where
+	"""Every rental waiting for its pickup, whatever its category, by where
 	its pickup stands, with the address to collect from.
 
-	Not limited to a day, unlike `technician_visits`: a device is out for days
-	or months, and the office needs to see all of them until they are back.
-	Every submitted Rental order in `Active` or `Ready for Pickup`, as the
-	phone's Pickups board (`nhk.api.ops.pickups`); the category is the latest
-	delivery's, blank on orders delivered before visits were recorded.
-	Gated as `technician_visits` is.
+	Not limited to a day, unlike `technician_visits`: the office needs to see
+	every one until it is collected. Every submitted Rental order marked
+	`Ready for Pickup`, and an `Active` one whose pickup is out
+	(`PICKUP_GROUPS`), as the phone's Pickups board (`nhk.api.ops.pickups`);
+	the category is the latest delivery's, blank on orders delivered before
+	visits were recorded. Gated as `technician_visits` is.
 	"""
 	return _pickups()
 
@@ -175,14 +203,9 @@ def _pickups(sleep_studies_only=False):
 	frappe.has_permission("Technician Visit Entry", "share", throw=True)
 
 	from nhk.api import addresses
-	from nhk.api.pickup import (
-		DELIVERED_ORDER_STATUS,
-		READY_FOR_PICKUP,
-		SLEEP_STUDY_PREFIX,
-		pickup_reasons,
-	)
+	from nhk.api.pickup import DELIVERED_ORDER_STATUS, SLEEP_STUDY_PREFIX, pickup_reasons
 
-	# The latest delivery on each order still out.
+	# The latest delivery on each order still out and on a tab.
 	orders = frappe.db.sql(
 		f"""select so.name as sales_order_id, so.status as order_status, so.customer_name,
 			so.pickup_date, so.pickup_reason, so.permanent_address_link, so.permanent_address,
@@ -195,7 +218,8 @@ def _pickups(sleep_studies_only=False):
 			where d2.sales_order_id = so.name and d2.type = 'Delivery' and d2.status != 'Assigned'
 				{"and d2.technician_category like %(prefix)s" if sleep_studies_only else ""}
 			order by d2.creation desc limit 1)
-		where so.docstatus = 1 and so.order_type = 'Rental' and so.status in %(statuses)s""",
+		where so.docstatus = 1 and so.order_type = 'Rental' and so.status in %(statuses)s
+			and {ON_A_PICKUP_TAB}""",
 		{"prefix": SLEEP_STUDY_PREFIX + "%", "statuses": (DELIVERED_ORDER_STATUS, READY_FOR_PICKUP)},
 		as_dict=True,
 	)
@@ -204,12 +228,9 @@ def _pickups(sleep_studies_only=False):
 	rows = []
 	for order in orders:
 		pickup = pickups.get(order.sales_order_id)
-		if order.order_status == DELIVERED_ORDER_STATUS and not pickup:
-			group = "With Patient"
-		elif not pickup or pickup.technician_response == "Rejected":
-			group = "To Assign"
-		else:
-			group = "Assigned"
+		group = pickup_group(order.order_status, pickup)
+		if not group:
+			continue
 		order["group"] = group
 		order["customer_name"] = (order.customer_name or "").strip()
 		order["delivery_technician_name"] = (order.delivery_technician_name or "").strip()
@@ -223,6 +244,7 @@ def _pickups(sleep_studies_only=False):
 	position = {group: i for i, group in enumerate(PICKUP_GROUPS)}
 	rows.sort(key=lambda r: (position[r["group"]], str(r.delivered_at or ""), r.sales_order_id))
 	counts = {group: sum(1 for r in rows if r["group"] == group) for group in PICKUP_GROUPS}
+	counts[WITH_PATIENT] = len(rows)
 	return {"counts": counts, "rows": rows, "pickup_reasons": pickup_reasons()}
 
 

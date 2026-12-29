@@ -12,6 +12,7 @@ deleted afterwards, and every token it changes is put back.
 
 import email
 import email.policy
+import os
 import sys
 import uuid
 
@@ -360,6 +361,183 @@ def test_the_mobile_number_is_required_on_both_forms(cleanup):
 		raise AssertionError("accepted a form without a mobile number: %s" % answers["kind"])
 
 
+# --------------------------------------------------------------------------
+# phone numbers: digits only, any length (V3 ticket 44)
+# --------------------------------------------------------------------------
+
+def test_a_phone_number_is_digits_with_an_optional_plus_of_any_length(cleanup):
+	from nhk.api.order_form import _mobile as clean
+
+	taken = {
+		"+447911123456": "+447911123456", "+44 7911-123 456": "+447911123456", "12345678": "12345678",
+		"12345": "12345", "+1 202 555 0143": "+12025550143", "+123456789012345": "+123456789012345",
+		"0091 98450 12345": "00919845012345", " 080-2345 6789 ": "08023456789",
+	}
+	for typed, saved in taken.items():
+		assert clean(typed, "Mobile number") == saved, (typed, clean(typed, "Mobile number"))
+	for typed in ("98abc", "NA", "+", "9845+012345", "++447911123456", "98450/12345", "+ - "):
+		try:
+			clean(typed, "WhatsApp number")
+		except frappe.ValidationError as exc:
+			assert "WhatsApp number" in str(exc), exc
+			continue
+		raise AssertionError("took %r" % typed)
+
+
+def test_an_indian_number_is_saved_as_ten_digits_as_before(cleanup):
+	from nhk.api.order_form import _mobile as clean
+
+	for typed in ("9845012345", "98450 12345", "98450-12345", "+91 98450 12345", "+919845012345",
+			"91 98450 12345", "919845012345"):
+		assert clean(typed, "Mobile number") == "9845012345", (typed, clean(typed, "Mobile number"))
+	assert clean("", "WhatsApp number") == "" and clean("  ", "WhatsApp number") == ""
+
+
+def test_pasted_phone_numbers_with_invisible_marks_and_formatting_are_cleaned(cleanup):
+	"""Drop WhatsApp/Contacts marks, Unicode dashes, parens and dots (V3 ticket 46)."""
+	from nhk.api.order_form import _mobile as clean
+
+	taken = {
+		"\u202a+91 98765 43210\u202c": "9876543210",
+		"\u202a91 98765 43210\u202c": "9876543210",
+		"98765 43210\u202c": "9876543210",
+		"\u200e+91 98765 43210": "9876543210",
+		"\u200f+91 98765 43210": "9876543210",
+		"\u200b+91 98765 43210": "9876543210",
+		"\ufeff+91 98765 43210": "9876543210",
+		"\u2066+91 98765 43210\u2069": "9876543210",
+		"+91\u00a098765\u00a043210\u202c": "9876543210",
+		"\t98765 43210": "9876543210",
+		"+91\u201198765\u201143210": "9876543210",
+		"+91\u20139876543210": "9876543210",
+		"+91\u20149876543210": "9876543210",
+		"+91\u22129876543210": "9876543210",
+		"(+91) 98765 43210": "9876543210",
+		"+1 (415) 555-0199": "+14155550199",
+		"+91.98765.43210": "9876543210",
+		"(080) 1234": "0801234",
+		"\uff0b91 98765 43210": "9876543210",
+		"\u202a+44 (7911) 123\u2011456\u202c": "+447911123456",
+	}
+	for typed, saved in taken.items():
+		got = clean(typed, "Mobile number")
+		assert got == saved, (typed, got)
+	assert clean("\u202a \u202c", "WhatsApp number") == ""
+	try:
+		clean("\u202a \u202c", "Mobile number", required=True)
+	except frappe.ValidationError as exc:
+		assert "Mobile number is required" in str(exc), exc
+	else:
+		raise AssertionError("accepted invisible-only required mobile")
+	bad = (
+		"98abc", "NA", "+", "9845+012345", "++447911123456",
+		"98450/12345", "\u202a98abc\u202c",
+	)
+	for typed in bad:
+		try:
+			clean(typed, "Mobile number")
+		except frappe.ValidationError as exc:
+			assert "Mobile number" in str(exc), exc
+			continue
+		raise AssertionError(f"took {typed!r}")
+
+
+def test_the_form_takes_international_and_short_numbers(cleanup):
+	user = _sales_users(1)[0]
+	# Unique to this run: the repeat check counts the last REPEAT_HOURS.
+	mobile = "+44" + str(uuid.uuid4().int)[:12]
+	typed = mobile[:3] + " " + mobile[3:7] + "-" + mobile[7:]
+	name = _submit(cleanup, user, mobile=typed, whatsapp="12345678", alternate_mobile="+1 202-555-0143")
+	so = frappe.get_doc("Sales Order", name)
+	assert (so.custom_of_mobile, so.custom_of_whatsapp, so.custom_of_alternate_mobile) == (
+		mobile, "12345678", "+12025550143"), (so.custom_of_mobile, so.custom_of_whatsapp, so.custom_of_alternate_mobile)
+	# 16 characters: more than the Customer's old 13-character Mobile Number held.
+	assert frappe.db.get_value("Customer", so.customer, "mobile_number") == mobile
+	assert so.customer_mobile_no == mobile, so.customer_mobile_no
+	# The same patient on the same number again is found, not made twice.
+	_a_day_ago(name)
+	again = _submit(cleanup, user, mobile=mobile, patient_name=so.customer_name)
+	assert _customer_and_flag(again) == (so.customer, 0), _customer_and_flag(again)
+
+
+def test_a_short_number_with_91_in_front_finds_its_patient_again(cleanup):
+	"""`+91` plus anything but ten digits is kept as typed, and the patient match still finds it."""
+	user = _sales_users(1)[0]
+	mobile = "+91" + str(uuid.uuid4().int)[:7]
+	first = _submit(cleanup, user, mobile=mobile, patient_name="Short Number")
+	_a_day_ago(first)
+	again = _submit(cleanup, user, mobile=mobile[:3] + " " + mobile[3:], patient_name="Short Number")
+	assert _customer_and_flag(again) == _customer_and_flag(first), (_customer_and_flag(first), _customer_and_flag(again))
+
+
+def test_a_desk_typed_mobile_with_spaces_dashes_or_91_finds_its_patient(cleanup):
+	user = _sales_users(1)[0]
+	first = _submit(cleanup, user, patient_name="Desk Typed")
+	customer = _customer_and_flag(first)[0]
+	mobile = frappe.db.get_value("Customer", customer, "mobile_number")
+	_a_day_ago(first)
+	for typed in ("+91 " + mobile[:5] + " " + mobile[5:], mobile[:5] + "-" + mobile[5:]):
+		frappe.db.set_value("Customer", customer, "mobile_number", typed)
+		again = _submit(cleanup, user, mobile=mobile, patient_name="Desk Typed")
+		assert _customer_and_flag(again) == (customer, 0), (typed, _customer_and_flag(again))
+		_a_day_ago(again)
+
+
+def test_the_form_refuses_a_phone_number_with_letters(cleanup):
+	from nhk.api import order_form
+
+	token = _token(_sales_users(1)[0])[1]
+	for field in ("mobile", "whatsapp", "alternate_mobile"):
+		try:
+			_as("Guest", order_form.submit, token, _answers(**{field: "98abc"}))
+		except frappe.ValidationError as exc:
+			assert "digits" in str(exc), exc
+			continue
+		raise AssertionError("accepted 98abc as %s" % field)
+
+
+def test_the_page_puts_no_length_on_a_phone_number(cleanup):
+	with open(os.path.join(os.path.dirname(_order_form.__file__), "..", "www", "order-form.html"),
+			encoding="utf-8") as f:
+		page = f.read()
+	for field in ("mobile", "whatsapp", "alternate_mobile"):
+		tag = page.split('id="%s"' % field, 1)[1].split(">", 1)[0]
+		assert "maxlength" not in tag and "pattern" not in tag, (field, tag)
+
+
+def test_the_page_strips_invisible_format_marks_on_phone_inputs(cleanup):
+	with open(os.path.join(os.path.dirname(_order_form.__file__), "..", "www", "order-form.html"),
+			encoding="utf-8") as f:
+		page = f.read()
+	block = page.split("const INVISIBLE_PHONE_MARKS", 1)[1].split("const value", 1)[0]
+	for token in (r"\u200B-\u200F", r"\u202A-\u202E", r"\u2066-\u2069", r"\uFEFF"):
+		assert token in block, token
+	for field in ('"mobile"', '"whatsapp"', '"alternate_mobile"', '"input"', '"paste"'):
+		assert field in block, field
+
+
+def test_the_form_accepts_whatsapp_pasted_phone_numbers(cleanup):
+	user = _sales_users(1)[0]
+	raw_ten = _mobile()
+	pasted_mobile = f"\u202a+91 {raw_ten[:5]} {raw_ten[5:]}\u202c"
+	pasted_wa = f"{raw_ten[:5]}\u00a0{raw_ten[5:]}\u202c"
+	pasted_alt = f"+91\u2011{raw_ten[:5]}\u2011{raw_ten[5:]}"
+	name = _submit(cleanup, user, mobile=pasted_mobile, whatsapp=pasted_wa,
+		alternate_mobile=pasted_alt)
+	so = frappe.get_doc("Sales Order", name)
+	assert (so.custom_of_mobile, so.custom_of_whatsapp, so.custom_of_alternate_mobile) == (
+		raw_ten, raw_ten, raw_ten)
+
+
+def test_the_desk_customer_mobile_number_is_a_normal_data_field(cleanup):
+	"""The ERPNext fork caps Customer Mobile Number at 13 characters; the nhk Property Setter lifts it (ticket 44)."""
+	field = frappe.get_meta("Customer").get_field("mobile_number")
+	assert (field.fieldtype, field.length) == ("Data", 140), (field.fieldtype, field.length)
+	column = frappe.db.sql("""select character_maximum_length from information_schema.columns
+		where table_schema = database() and table_name = 'tabCustomer' and column_name = 'mobile_number'""")
+	assert column[0][0] >= 140, column
+
+
 def test_the_same_mobile_and_name_reuses_the_patient(cleanup):
 	user = _sales_users(1)[0]
 	mobile = _mobile()
@@ -541,7 +719,7 @@ def test_the_form_refuses_what_the_google_forms_refused(cleanup):
 
 	token = _token(_sales_users(1)[0])[1]
 	bad_answers = [
-		_answers(patient_name=""), _answers(age=""), _answers(mobile="12345"), _answers(doctor=""),
+		_answers(patient_name=""), _answers(age=""), _answers(mobile="98abc"), _answers(doctor=""),
 		_answers(delivery_address=""), _answers(diagnosis=""), _answers(email=""), _answers(email="not-an-email"),
 		_answers(kind="Shopping Cart"), _answers(rent=[]), _answers(rent=[{"product": "Oxygen Concentrator"}]),
 		_answers(rent=[{"product": "Rocket", "duration": "7 days"}]),
@@ -621,6 +799,19 @@ def _copy_with(users, name):
 	return list(SENT)
 
 
+def _copy_of(name, users=None):
+	"""The office's copy of order `name`, as the mail it would send: (mail, its HTML body, its attachments)."""
+	(sent,) = _copy_with(users or _sales_users(1), name)
+	mail = email.message_from_string(sent.message, policy=email.policy.default)
+	return mail, mail.get_body(("html",)).get_content(), list(mail.iter_attachments())
+
+
+def _assert_no_pdf(mail, label):
+	"""No PDF on a new order's copy (V3 ticket 42, owner 19 Dec): nothing attached, no application/pdf part."""
+	parts = [part.get_content_type() for part in mail.walk()]
+	assert list(mail.iter_attachments()) == [] and "application/pdf" not in parts, (label, parts)
+
+
 def test_a_submission_queues_the_office_copy(cleanup):
 	QUEUED.clear()
 	name = _submit(cleanup, _sales_users(1)[0])
@@ -645,15 +836,14 @@ def test_the_copy_goes_to_the_admin_settings_recipients_with_every_answer(cleanu
 	account = frappe.get_doc("Email Account", frappe.get_single("Admin Settings").email_account)
 	assert sent.account.name == account.name
 	assert mail["From"].addresses[0].addr_spec == account.email_id, mail["From"]
-	assert name in mail["Subject"] and "Rent" in mail["Subject"], mail["Subject"]
+	assert mail["Subject"] == "<b>Copy</b> Test Order", mail["Subject"]
 	assert mail["Message-Id"], "Gmail needs a Message-Id"
 	body = mail.get_body(("html",)).get_content()
 	for text in ("&lt;b&gt;Copy&lt;/b&gt; Test", "Dr Test, Test Hospital", "Rent: Oxygen Concentrator, 7 days",
 			"Ring twice<br>Gate 2", current_sales_person(enabled)):
 		assert text in body, text
 	assert "<b>Copy</b>" not in body, "the public form's input must be escaped"
-	(pdf,) = list(mail.iter_attachments())
-	assert pdf.get_filename() == name + ".pdf" and pdf.get_content()[:4] == b"%PDF", pdf.get_filename()
+	_assert_no_pdf(mail, name)
 	notes = frappe.get_all("Comment", filters={"reference_doctype": "Sales Order", "reference_name": name,
 		"comment_type": "Info"}, pluck="content")
 	assert any(all(e in n for e in expected) for n in notes), notes
@@ -663,6 +853,146 @@ def test_no_recipients_or_no_order_sends_nothing(cleanup):
 	name = _submit(cleanup, _sales_users(1)[0])
 	assert _copy_with([], name) == []
 	assert _copy_with([_sales_users(1)[0]], "SAL-ORD-NO-SUCH-ORDER") == []
+
+
+# The copy names the patient and the kind, never the order number (V3 ticket 37, client 18 Dec): the office
+# sorts these mails into Gmail labels on "Order" and "Sleep Study".
+
+
+def test_the_copy_is_the_patients_order_with_no_order_number_but_the_link(cleanup):
+	name = _submit(cleanup, _sales_users(1)[0], patient_name="Sandeep  Copy Test")
+	mail, body, _attachments = _copy_of(name)
+
+	assert mail["Subject"] == "Sandeep Copy Test Order", mail["Subject"]
+	link = "/app/sales-order/" + name
+	assert link in body and "Open the order" in body, "the link to the order stays"
+	assert name not in body.replace(link, ""), body
+	assert "Sales Person" in body and "Sandeep" in body, body
+	_assert_no_pdf(mail, name)
+
+
+def test_a_sleep_study_is_titled_sleep_study_and_every_other_request_order(cleanup):
+	user = _sales_users(1)[0]
+	sleep = _submit(cleanup, user, **_sleep_study(patient_name="Sandeep Sleep"))
+	mail, _body, _attachments = _copy_of(sleep)
+	assert mail["Subject"] == "Sandeep Sleep Sleep Study", mail["Subject"]
+	_assert_no_pdf(mail, sleep)
+
+	others = {
+		"Purchase": {"kind": "Purchase", "purchase": ["Auto CPAP"]},
+		"Titration": {"kind": "Titration / CPAP Trial", "titration_days": "2 Days"},
+		"Nursing": {"kind": "Nursing / Caretaker"},
+		"ABPM": {"kind": "Diagnostic Study", "test": "ABPM Test (24 hrs)", "height": "170 cm", "weight": "80 kg"},
+		"Holter": {"kind": "Diagnostic Study", "test": "Holter Test", "height": "170 cm", "weight": "80 kg"},
+	}
+	for label, request in others.items():
+		name = _submit(cleanup, user, patient_name="Sandeep " + label, rent=[], **request)
+		mail, _body, _attachments = _copy_of(name)
+		assert mail["Subject"] == "Sandeep %s Order" % label, (label, mail["Subject"])
+		_assert_no_pdf(mail, label)
+
+
+def test_with_form_answers_the_forms_test_decides_whatever_the_order_became(cleanup):
+	"""`kinds_of` reads the form's test on drafts only, and a renewal first; the copy follows the form."""
+	sleep = _submit(cleanup, _sales_users(1)[0], **_sleep_study(patient_name="Sandeep Renewed"))
+	earlier = frappe.get_all("Sales Order", filters={"docstatus": 1}, limit=1, pluck="name")[0]
+	frappe.db.set_value("Sales Order", sleep, "previous_order_id", earlier, update_modified=False)
+	mail, _body, _attachments = _copy_of(sleep)
+	assert mail["Subject"] == "Sandeep Renewed Sleep Study", mail["Subject"]
+
+
+def test_an_order_raised_from_the_app_is_titled_by_its_own_request(cleanup):
+	"""`new_order_from` (`draft_from_order`) stores the request's answers as the form does, so its test
+	decides."""
+	from nhk.api import order_form
+
+	user = _sales_users(1)[0]
+	source = _submit(cleanup, user, patient_name="Sandeep From App")
+	sales_person = current_sales_person(user)
+	requests = (
+		({"kind": "Diagnostic Study", "test": "Sleep Study Test"}, "Sandeep From App Sleep Study"),
+		({"kind": "Purchase", "purchase": ["Bipap"]}, "Sandeep From App Order"),
+	)
+	for request, title in requests:
+		new = order_form.draft_from_order(frappe.get_doc("Sales Order", source), request, sales_person).name
+		cleanup.add("Sales Order", new)
+		mail, body, _attachments = _copy_of(new)
+		assert mail["Subject"] == title, mail["Subject"]
+		assert new not in body.replace("/app/sales-order/" + new, "")
+		_assert_no_pdf(mail, title)
+
+
+def test_an_order_with_no_form_answers_is_a_sleep_study_by_its_items(cleanup):
+	"""The same rule as the app's order labels and the Draft Orders tabs (`nhk.api.revenue.kinds_of`): a desk
+	order with a sleep study item is a Sleep Study. The copy only reads the order, but notes on it that it
+	went."""
+	from nhk.api.revenue import kinds_of
+	from nhk.nhk.report.sales_person_doctor_monthly import sales_person_doctor_monthly as report
+
+	desk = frappe.db.sql(
+		"""select name, customer_name from `tabSales Order`
+		where docstatus = 1 and coalesce(custom_of_kind, '') = '' and coalesce(customer_name, '') != ''
+			and order_type = 'Rental'
+		order by creation desc limit 200""",
+		as_dict=True,
+	)
+	kinds = kinds_of([o.name for o in desk])
+	sleep = next((o for o in desk if kinds[o.name] == report.SLEEP_STUDY), None)
+	rental = next((o for o in desk if kinds[o.name] == report.RENTAL), None)
+	assert sleep and rental, "the snapshot needs a recent submitted desk sleep study and a desk rental"
+	before = {o.name: _comments_on(o.name) for o in (sleep, rental)}
+	try:
+		for order, word in ((sleep, "Sleep Study"), (rental, "Order")):
+			mail, _body, _attachments = _copy_of(order.name)
+			assert mail["Subject"] == "%s %s" % (" ".join(order.customer_name.split()), word), mail["Subject"]
+			_assert_no_pdf(mail, order.name)
+	finally:
+		for order in (sleep, rental):
+			for comment in _comments_on(order.name) - before[order.name]:
+				frappe.delete_doc("Comment", comment, ignore_permissions=True, force=True)
+		frappe.db.commit()
+
+
+def _comments_on(order):
+	return set(frappe.get_all("Comment", filters={"reference_doctype": "Sales Order", "reference_name": order},
+		pluck="name"))
+
+
+def test_the_copy_makes_no_print_and_goes_without_a_pdf(cleanup):
+	"""A new order's copy has no PDF (V3 ticket 42, owner 19 Dec): the order is never printed for it, for any
+	kind of request, and nothing is logged."""
+	from frappe.utils import pdf as frappe_pdf
+
+	user = _sales_users(1)[0]
+	names = {
+		"Sandeep Rent Order": _submit(cleanup, user, patient_name="Sandeep Rent"),
+		"Sandeep Bought Order": _submit(cleanup, user, patient_name="Sandeep Bought", rent=[], kind="Purchase",
+			purchase=["Auto CPAP"]),
+		"Sandeep Slept Sleep Study": _submit(cleanup, user, **_sleep_study(patient_name="Sandeep Slept")),
+	}
+	printed = []
+	get_print, get_pdf = frappe.get_print, frappe_pdf.get_pdf
+
+	def recording(*args, **kwargs):
+		printed.append((args, kwargs))
+		raise AssertionError("the copy printed the order")
+
+	logs = set(frappe.get_all("Error Log", pluck="name"))
+	frappe.get_print = frappe_pdf.get_pdf = recording
+	try:
+		copies = {title: _copy_of(name) for title, name in names.items()}
+	finally:
+		frappe.get_print, frappe_pdf.get_pdf = get_print, get_pdf
+		for log in set(frappe.get_all("Error Log", pluck="name")) - logs:
+			cleanup.add("Error Log", log)
+	assert printed == [], printed
+	for title, (mail, body, _attachments) in copies.items():
+		assert mail["Subject"] == title, (title, mail["Subject"])
+		_assert_no_pdf(mail, title)
+		patient = " ".join(title.split()[:2])
+		assert patient in body, (title, "the body names the patient")
+	assert not frappe.get_all("Error Log", filters={"name": ("not in", list(logs) or [""]),
+		"reference_name": ("in", list(names.values()))}), "the copy logged an error"
 
 
 

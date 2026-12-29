@@ -120,6 +120,27 @@ def test_saved_even_when_the_recipient_has_no_phone(cleanup):
 	assert "Bell urgent" in saved[admin].data["body"]
 
 
+def test_t35_an_urgent_request_skips_an_nhk_admin_who_is_a_sales_person(cleanup):
+	"""The urgent Request alert opens the Office tab's request queue, which a Sales Person (PCC) holding NHK
+	Admin no longer sees (V3 ticket 35): they are not told; an NHK Admin who is no Sales Person still is."""
+	from test_ops import _pcc
+
+	from nhk.api import notify
+
+	user = _sales_person_only()
+	admin = _operations(cleanup)
+	pcc_admin = _pcc(cleanup, "NHK Admin")
+	frappe.db.commit()
+	assert pcc_admin not in notify._nhk_admins() and admin in notify._nhk_admins()
+
+	with _Captured():
+		request = _raise(cleanup, user, "Urgent call", "PCC admin urgent")["name"]
+		frappe.db.commit()
+
+	saved = _saved(cleanup, TASK, request)
+	assert admin in saved and pcc_admin not in saved, sorted(saved)
+
+
 def test_saved_even_when_the_push_fails(cleanup):
 	from nhk.api import notify
 

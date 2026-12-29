@@ -22,17 +22,16 @@ from typing import NamedTuple
 
 import frappe
 from frappe import _
-from frappe.utils import cint, cstr, escape_html, flt, formatdate, getdate, today
+from frappe.utils import add_days, cint, cstr, escape_html, flt, formatdate, getdate, today
 
 from nhk.api.order_form import (
 	REFERRER,
 	REFERRER_FIELD,
 	REFERRER_HOSPITAL,
 	REFERRER_NAME,
-	SLEEP_STUDY,
-	SLEEP_STUDY_ANSWERS,
 	choices,
 	draft_from_order,
+	form_answers,
 	links_of,
 	referrer_values,
 )
@@ -158,6 +157,31 @@ def login_of(sales_person: str | None) -> str | None:
 	return user
 
 
+def sales_person_mobile(sales_person: str | None) -> str | None:
+	"""The Sales Person's contact number: Employee `cell_number`, else linked User
+	`mobile_no` or `phone`. Returns None when missing. Never throws."""
+	sp = cstr(sales_person).strip()
+	if not sp:
+		return None
+	row = frappe.db.sql(
+		"""
+		select coalesce(
+			nullif(trim(e.cell_number), ''),
+			nullif(trim(u.mobile_no), ''),
+			nullif(trim(u.phone), '')
+		) as mobile
+		from `tabSales Person` sp
+		left join `tabEmployee` e on e.name = sp.employee
+		left join `tabUser` u on u.name = e.user_id
+		where sp.name = %s
+		limit 1
+		""",
+		sp,
+		as_dict=True,
+	)
+	return (row[0].mobile or "").strip() or None if row else None
+
+
 def _own_order(name):
 	"""The Sales Order `name`, if it belongs to the caller; else a PermissionError."""
 	sales_person = current_sales_person()
@@ -204,10 +228,25 @@ def _flag(value):
 	return bool(cint(value)) or cstr(value).strip().lower() == "true"
 
 
-def _scope(sales_person, stage=None, search="", include_cancelled=False):
-	"""The `where` clause (and values) for the caller's orders: theirs, in `stage`, matching `search`.
+def _month_bounds(month=None):
+	"""`(start, end, 'YYYY-MM')` for `month` (this calendar month when None), matching `revenue`."""
+	year, number = parse_month(month)
+	start = getdate(f"{year}-{number:02d}-01")
+	end = getdate(f"{year + (number == 12)}-{number % 12 + 1:02d}-01")
+	return start, end, month_key(year, number)
 
-	The Sales Person is always part of it: a stage, a search or a cursor can
+
+def _today_bounds():
+	"""Half-open `[today, tomorrow)` on `transaction_date` in the site's timezone."""
+	day = getdate(today())
+	return day, add_days(day, 1)
+
+
+def _scope(sales_person, stage=None, search="", include_cancelled=False, date_from=None, date_to=None):
+	"""The `where` clause (and values) for the caller's orders: theirs, in `stage`, matching `search`,
+	and optionally within `[date_from, date_to)` on `transaction_date`.
+
+	The Sales Person is always part of it: a stage, a search, a date window or a cursor can
 	only narrow what the caller owns, never widen it.
 	"""
 	clauses = ["so.sales_person = %(sales_person)s"]
@@ -222,6 +261,12 @@ def _scope(sales_person, stage=None, search="", include_cancelled=False):
 		values["statuses"] = list(statuses)
 	if search:
 		clauses.append(_search_clause(search, ("so.name", "so.customer_name"), "so.customer_mobile_no", values))
+	if date_from is not None:
+		clauses.append("so.transaction_date >= %(date_from)s")
+		values["date_from"] = date_from
+	if date_to is not None:
+		clauses.append("so.transaction_date < %(date_to)s")
+		values["date_to"] = date_to
 	return " and ".join(clauses), values
 
 
@@ -240,9 +285,9 @@ def _search_clause(search, columns, mobile_column, values):
 	return "(" + " or ".join(matches) + ")"
 
 
-def _stage_counts(sales_person, search="", include_cancelled=False):
-	"""[{key, label, count}] for the four stages, in order, under `search`."""
-	where, values = _scope(sales_person, None, search, include_cancelled)
+def _stage_counts(sales_person, search="", include_cancelled=False, date_from=None, date_to=None):
+	"""[{key, label, count}] for the four stages, in order, under `search` and optional date window."""
+	where, values = _scope(sales_person, None, search, include_cancelled, date_from=date_from, date_to=date_to)
 	by_status = dict(frappe.db.sql(
 		f"select so.status, count(*) from `tabSales Order` so where {where} group by so.status", values))
 	return [{"key": key, "label": label, "count": sum(by_status.get(s, 0) for s in statuses)}
@@ -250,13 +295,25 @@ def _stage_counts(sales_person, search="", include_cancelled=False):
 
 
 @frappe.whitelist()
-def home(search=None, include_cancelled=0):
-	"""The stage shortcuts for Home: the four stages and how many of the caller's orders each holds."""
-	return {"stages": _stage_counts(current_sales_person(), cstr(search).strip(), _flag(include_cancelled))}
+def home(search=None, include_cancelled=0, month=None):
+	"""The stage shortcuts for Home: the four stages and how many of the caller's orders each holds
+	in `month` (this calendar month by default, by `transaction_date`, matching `revenue`)."""
+	sales_person = current_sales_person()
+	start, end, key = _month_bounds(month)
+	return {
+		"month": key,
+		"stages": _stage_counts(
+			sales_person,
+			cstr(search).strip(),
+			_flag(include_cancelled),
+			date_from=start,
+			date_to=end,
+		),
+	}
 
 
 @frappe.whitelist()
-def orders(stage=None, search=None, cursor=None, limit=DEFAULT_LIMIT, include_cancelled=0):
+def orders(stage=None, search=None, cursor=None, limit=DEFAULT_LIMIT, include_cancelled=0, today_only=0, month=None):
 	"""One page of the caller's Sales Orders, Draft to Completed, newest first. Each row has its `kind`
 	(`kinds_of`: Order, Rental, Sleep Study, Service, Visit or Renewal), the label the app shows.
 
@@ -264,15 +321,31 @@ def orders(stage=None, search=None, cursor=None, limit=DEFAULT_LIMIT, include_ca
 	`search` matches the Sales Order ID, the patient's name or their mobile
 	number. Pages are keyed on the creation time and name, not offsets, so an
 	order arriving while someone scrolls does not shift the rest. `stages` are
-	the four counts under the same search, whatever stage is listed.
+	the four counts under the same search and date filter, whatever stage is listed.
 	Cancelled orders are left out of the list and the counts unless `include_cancelled` is 1.
+	When `today_only` is 1 ("true"), only orders whose `transaction_date` is today are listed and counted
+	(takes precedence over `month`). Otherwise, when `month` (`YYYY-MM`) is given, only orders whose
+	`transaction_date` falls in that calendar month are listed and counted.
 	"""
 	sales_person = current_sales_person()
 	search = cstr(search).strip()
 	limit = min(max(cint(limit) or DEFAULT_LIMIT, 1), MAX_LIMIT)
 
 	include_cancelled = _flag(include_cancelled)
-	where, values = _scope(sales_person, cstr(stage).strip() or None, search, include_cancelled)
+	if _flag(today_only):
+		date_from, date_to = _today_bounds()
+	elif cstr(month).strip():
+		date_from, date_to, _month_key = _month_bounds(cstr(month).strip())
+	else:
+		date_from, date_to = None, None
+	where, values = _scope(
+		sales_person,
+		cstr(stage).strip() or None,
+		search,
+		include_cancelled,
+		date_from=date_from,
+		date_to=date_to,
+	)
 	if cursor:
 		try:
 			after_creation, after_name = cstr(cursor).split("|", 1)
@@ -302,7 +375,7 @@ def orders(stage=None, search=None, cursor=None, limit=DEFAULT_LIMIT, include_ca
 	return {
 		"rows": rows,
 		"next_cursor": "%s|%s" % (last.creation, last.name) if more else None,
-		"stages": _stage_counts(sales_person, search, include_cancelled),
+		"stages": _stage_counts(sales_person, search, include_cancelled, date_from=date_from, date_to=date_to),
 	}
 
 
@@ -345,35 +418,7 @@ def order(name):
 	}
 
 
-def _form_answers(doc):
-	"""The order form's answers by question (`custom_of_<question>`), as the order details list them.
-
-	Dates and times read as a person writes them, and the sleep study's own
-	questions (`SLEEP_STUDY_ANSWERS`) only on a sleep study, as the desk shows
-	its Sleep Study section: rentals showed the submission's own time as Wake up
-	time (V3 ticket 18, demo bug B6).
-	"""
-	sleep_study = doc.get("custom_of_test") == SLEEP_STUDY
-	answers = {}
-	for f in doc.meta.fields:
-		if not f.fieldname.startswith("custom_of_") or f.fieldtype in ("Section Break", "Column Break", "Tab Break"):
-			continue
-		question = f.fieldname[len("custom_of_"):]
-		if question in SLEEP_STUDY_ANSWERS and not sleep_study:
-			continue
-		answers[question] = _readable(doc.get(f.fieldname), f.fieldtype)
-	return answers
-
-
-def _readable(value, fieldtype):
-	"""A Time as `6:30 AM`, a Date in the site's date format; anything else as stored."""
-	if value in (None, ""):
-		return value
-	if fieldtype == "Time":
-		return frappe.utils.get_time(value).strftime("%I:%M %p").lstrip("0")
-	if fieldtype == "Date":
-		return formatdate(value)
-	return value
+_form_answers = form_answers
 
 
 def _visits_of(orders, latest_of_each_type=False):

@@ -8,6 +8,10 @@ laptop. The Office tab lets an `NHK Admin` do it from the phone (bench spec
 Every endpoint here starts with `require_office`, then calls the function the
 desk already uses, so the desk's own permission checks still run behind it.
 
+The gate and the tab differ (V3 ticket 35): `require_office` is the role
+(`holds_office_role`); `whoami`'s `is_office`, which shows the tab, also leaves
+out a Sales Person (PCC) who holds the role (`is_office`).
+
 Why the gate is the `NHK Admin` role and not `share` on Technician Visit Entry,
 which is what "the office" means on the desk (`nhk.api.assignment.reassign_visit`):
 `share` is also held by `System Manager`, and the phone is meant to be the
@@ -39,8 +43,8 @@ class NotOffice(frappe.PermissionError):
 	"""The session user does not hold `NHK Admin`."""
 
 
-def is_office(user: str | None = None) -> bool:
-	"""Whether `user` (the session user by default) may use the Office tab.
+def holds_office_role(user: str | None = None) -> bool:
+	"""Whether `user` (the session user by default) holds `NHK Admin`: the gate on every endpoint here.
 
 	Administrator is refused, as `current_technician` refuses it: it is not a
 	person in the office, and letting it through would make every test of the
@@ -52,8 +56,20 @@ def is_office(user: str | None = None) -> bool:
 	return OFFICE_ROLE in frappe.get_roles(user)
 
 
+def is_office(user: str | None = None) -> bool:
+	"""Whether the app shows `user` the Office tab: `NHK Admin`, and not a Sales Person (PCC).
+
+	11 of the 17 Sales Persons on live hold `NHK Admin`, as their desk permission. The owner (18 Dec, V3
+	ticket 35) hid the Office tab from them, with no new role and no role changed. A Sales Person is
+	`whoami`'s `is_sales_person` (`sales_person_of`). Only what the app is told changes: the endpoints'
+	gate stays `holds_office_role`, and the desk is untouched.
+	"""
+	user = user or frappe.session.user
+	return holds_office_role(user) and not sales_person_of(user)
+
+
 def require_office() -> None:
-	if not is_office():
+	if not holds_office_role():
 		frappe.throw(_("Only {0} users can do this from the app.").format(OFFICE_ROLE), NotOffice)
 
 
@@ -302,8 +318,8 @@ def sales_order(name):
 	order = frappe.db.get_value(
 		"Sales Order", name,
 		["name", "docstatus", "order_type", "status", "customer", "transaction_date", "delivery_date",
-		 "end_date", "pickup_date", "grand_total", "reason_for_payment_pending",
-		 "per_billed", "per_delivered", "skip_delivery_note"],
+		 "end_date", "pickup_date", "pickup_reason", "pickup_remark", "grand_total",
+		 "reason_for_payment_pending", "per_billed", "per_delivered", "skip_delivery_note"],
 		as_dict=True,
 	)
 	if not order or order.docstatus != 1:
@@ -316,8 +332,11 @@ def sales_order(name):
 		order.pop(field)
 
 	from nhk.api import addresses, visits
+	from nhk.api.order_form import form_answers
+	from nhk.api.sales_person import PCC_REMARKS, sales_person_mobile
 	from nhk.custom_script import get_sales_order_details
 
+	so_doc = frappe.get_doc("Sales Order", name)
 	detail = get_sales_order_details(name)
 	for key in _LEDGER_KEYS:
 		detail.pop(key, None)
@@ -331,6 +350,15 @@ def sales_order(name):
 		"order": {
 			**detail,
 			**order,
+			"pickup_reason": (order.get("pickup_reason") or "").strip() or None,
+			"pickup_remark": (order.get("pickup_remark") or "").strip() or None,
+			"form": form_answers(so_doc),
+			"sales_person": (so_doc.get("sales_person") or "").strip() or None,
+			"sales_person_mobile": sales_person_mobile(so_doc.get("sales_person")),
+			"pcc_remarks": (so_doc.get(PCC_REMARKS) or "").strip() or None,
+			"doctor_name": (so_doc.get("custom_referrer_name") or "").strip() or None,
+			"hospital_name": (so_doc.get("custom_referrer_hospital") or "").strip() or None,
+			"start_date": str(so_doc.get("start_date")) if so_doc.get("start_date") else None,
 			"kind": kinds_of([name])[name],
 			"customer_name": (detail.get("customer_name") or "").strip(),
 			"payment_status": _payment_status(detail),
@@ -676,8 +704,12 @@ PICKUP_ORDER_STATUSES = ITEM_PICKUP_ORDER_STATUSES
 #:
 #: * **To Assign** -- the order is `Ready for Pickup` and nobody has the pickup,
 #:   or the technician who had it rejected it.
-#: * **With Patient** -- `Active` or `Partially Closed` with no pickup arranged. Soonest `end_date` first.
+#: * **With Patient** -- every order on To Assign or Assigned: each order marked `Ready for Pickup`, assigned or
+#:   not (V3 ticket 38, owner 18 Dec). Soonest `end_date` first. An `Active` or `Partially Closed` rental nobody
+#:   marked Ready for Pickup is on no tab; the Sales Orders list still offers its Assign Pickup.
 #: * **Assigned** -- a technician has the pickup and has not done it yet.
+#:
+#: The desk block's own rule (`nhk.api.office.pickup_group`). A row's `group` is To Assign or Assigned.
 PICKUP_TABS = ("To Assign", "With Patient", "Assigned")
 
 
@@ -687,15 +719,18 @@ def pickups(group=None, search=None, cursor=None, limit=PAGE_SIZE):
 
 	`office.sleep_study_pickups` widened from sleep studies to every submitted
 	Rental order out with a patient (`PICKUP_ORDER_STATUSES`; 368 Active or Ready for Pickup on nhk.local,
-	2026-10-10), so it reads them all, groups them, and pages in memory. Sleep
-	studies are marked with `is_sleep_study`, from their latest delivery.
+	2026-10-10). It reads only those on a tab (`office.ON_A_PICKUP_TAB`, `office.pickup_group`: marked
+	Ready for Pickup, or a pickup out; 2 of 433 on nhk-test.local, 2026-12-19; V3 ticket 40), and pages in
+	memory. A row's `group` is To
+	Assign or Assigned, also on the With Patient tab, which lists both. Sleep studies are marked with
+	`is_sleep_study`, from their latest delivery.
 
 	`search` is the Sales Orders list's: order, customer name, or mobile.
 	`cursor` is an offset into the tab, `next_cursor` the next one.
 	"""
 	require_office()
 
-	from nhk.api.office import _open_pickups
+	from nhk.api.office import ON_A_PICKUP_TAB, WITH_PATIENT, _open_pickups, pickup_group
 	from nhk.api.pickup import SLEEP_STUDY_PREFIX
 
 	group = group or PICKUP_TABS[0]
@@ -716,7 +751,7 @@ def pickups(group=None, search=None, cursor=None, limit=PAGE_SIZE):
 			select d2.name from `tabTechnician Visit Entry` d2
 			where d2.sales_order_id = so.name and d2.type = 'Delivery'
 			order by d2.creation desc limit 1)
-		where {where} and so.status in %(pickup_statuses)s""",
+		where {where} and so.status in %(pickup_statuses)s and {ON_A_PICKUP_TAB}""",
 		{**values, "pickup_statuses": PICKUP_ORDER_STATUSES}, as_dict=True,
 	)
 	open_pickups = _open_pickups([o.sales_order_id for o in orders])
@@ -724,12 +759,9 @@ def pickups(group=None, search=None, cursor=None, limit=PAGE_SIZE):
 	tabs = {tab: [] for tab in PICKUP_TABS}
 	for row in orders:
 		pickup = open_pickups.get(row.sales_order_id)
-		if row.order_status != READY_FOR_PICKUP and not pickup:
-			tab = "With Patient"
-		elif not pickup or pickup.technician_response == "Rejected":
-			tab = "To Assign"
-		else:
-			tab = "Assigned"
+		tab = pickup_group(row.order_status, pickup)
+		if not tab:
+			continue
 		row["group"] = tab
 		row["pickup"] = pickup
 		row["is_sleep_study"] = (row.technician_category or "").startswith(SLEEP_STUDY_PREFIX)
@@ -739,6 +771,7 @@ def pickups(group=None, search=None, cursor=None, limit=PAGE_SIZE):
 			frappe._dict(name=row.sales_order_id, order_type=row.order_type, status=row.order_status),
 			has_open_pickup=bool(pickup))
 		tabs[tab].append(row)
+		tabs[WITH_PATIENT].append(row)
 
 	far = "9999-12-31"
 	tabs["To Assign"].sort(key=lambda r: (str(r.pickup_date or far), r.sales_order_id))
@@ -862,7 +895,8 @@ def sleep_study_pickups():
 	"""Every sleep study still out with a patient: `nhk.api.office.sleep_study_pickups`.
 
 	The desk block's second group -- With Patient, To Assign, Assigned -- row
-	for row, with the phone's `actions`: `assign_pickup` while no pickup is out,
+	for row (each row's `group` is To Assign or Assigned; With Patient counts
+	them all), with the phone's `actions`: `assign_pickup` while no pickup is out,
 	and the pickup visit's own `reassign` / `reschedule` once one is.
 	"""
 	require_office()

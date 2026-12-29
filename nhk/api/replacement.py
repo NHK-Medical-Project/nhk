@@ -22,7 +22,7 @@ import frappe
 from frappe import _
 from frappe.utils import get_datetime, now_datetime
 
-from nhk.api.order_steps import device_out_elsewhere
+from nhk.api.order_steps import device_out_elsewhere, holder_of
 from nhk.api.visits import pickup_rows
 
 #: The row statuses the desk offers Item Replacement on, by the job that may
@@ -358,17 +358,28 @@ def cancel_replacement(visit_id, note=None):
 		frappe.throw(_("{0} is already {1}.").format(visit.name, visit.status))
 	_assert_office_may_change(visit)
 
-	_release(visit.new_item, visit.sales_order_id)
+	line = _("Replacement {0} cancelled by office ({1});").format(visit.name, frappe.session.user)
+	call_off(visit, line, note)
+	return {"name": visit.name, "status": visit.status}
+
+
+def call_off(visit, line, note=None):
+	"""Close an open Replacement visit unpaid and free its reserved device, unless
+	something else holds it. Comments `line`, what became of the device and `note`
+	on the order and the visit, and returns that text. The caller checks permissions.
+	"""
+	if _release(visit.new_item, visit.sales_order_id, visit.name):
+		line += " " + _("{0} released.").format(visit.new_item)
+	else:
+		line += " " + _("{0} was not reserved by it alone and stays {1}.").format(
+			visit.new_item, frappe.db.get_value("Item", visit.new_item, "status") or _("as it is"))
 	visit.status = "Closed"
 	visit.charges = 0
 	visit.save(ignore_permissions=True)
-
-	line = _("Replacement {0} cancelled by office ({1}); {2} released.").format(
-		visit.name, frappe.session.user, visit.new_item)
 	if note and note.strip():
 		line += " " + note.strip()
 	_comment(line, visit.sales_order_id, visit.name)
-	return {"name": visit.name, "status": visit.status}
+	return line
 
 
 def complete_scheduled(visit):
@@ -499,16 +510,20 @@ def _free_device(new_item, old_item, sales_order_id):
 	return new
 
 
-def _release(item_code, sales_order_id):
-	"""Put a device reserved for a replacement back in stock."""
+def _release(item_code, sales_order_id, visit):
+	"""Put the device `visit` reserved back in stock; whether it was. Left alone when
+	an open order or another open replacement holds it (`holder_of`)."""
 	if not item_code or not frappe.db.exists("Item", item_code):
-		return
+		return False
 	item = frappe.get_doc("Item", item_code)
 	if item.status != "Reserved" or item.custom_sales_order_id not in (sales_order_id, None, ""):
-		return
+		return False
+	if holder_of(item_code, but_visit=visit):
+		return False
 	item.status = "Available"
 	item.custom_sales_order_id = ""
 	item.save(ignore_permissions=True)
+	return True
 
 
 def _comment(text, sales_order, visit):

@@ -41,8 +41,16 @@ def _one(users, what):
 	return sorted(users)[0]
 
 
+def _sales_person_logins():
+	from test_sales_person import _sales_logins  # here: test_sales_person imports this module
+
+	return {u.lower() for u in _sales_logins()}
+
+
 def office_only():
-	return _one((_holders("NHK Admin") & _people()) - _technician_logins(), "NHK Admin and not a technician")
+	"""An NHK Admin who is neither a technician nor a Sales Person, so has the Office tab (V3 ticket 35)."""
+	return _one((_holders("NHK Admin") & _people()) - _technician_logins() - _sales_person_logins(),
+		"NHK Admin and not a technician or a sales person")
 
 
 def technician_only():
@@ -144,6 +152,105 @@ def test_the_office_gate_refuses_administrator(cleanup):
 	from nhk.api.ops import require_office
 
 	assert _refused("Administrator", require_office)
+
+
+# --------------------------------------------------------------------------
+# the Office tab is hidden from a Sales Person (PCC) who holds NHK Admin (V3 ticket 35)
+# --------------------------------------------------------------------------
+# Built logins, not real ones: on the live snapshot 11 of the 17 Sales Persons hold NHK Admin, and which real
+# login is which kind changes as the office edits roles.
+
+def _admin(cleanup):
+	"""A new desk login holding NHK Admin and nothing else."""
+	from test_operations_queue import _operations
+
+	return _operations(cleanup)
+
+
+def _pcc(cleanup, *roles):
+	"""A new Sales Person login, made as the office makes one, holding `roles` as well."""
+	from test_sales_person import _sales_login
+
+	user, _sales_person = _sales_login(cleanup)
+	_grant(user, *roles)
+	return user
+
+
+def _grant(user, *roles):
+	"""Give `user` `roles` as rows, as the office ticks them on the desk. Not through `User.add_roles`: the
+	login's role profile (NHK Sales) would put its roles back when the User is saved. Deleted with the User."""
+	for role in roles:
+		frappe.get_doc({"doctype": "Has Role", "parenttype": "User", "parentfield": "roles", "parent": user,
+			"role": role}).db_insert()
+	frappe.db.commit()
+	frappe.clear_cache(user=user)
+
+
+def _make_technician(cleanup, user):
+	"""Link `user` to a new Technician Details record, so `current_technician` finds it. `user_mail_id` links
+	to NHK User, which the built logins do not have; `current_technician` reads only the field."""
+	doc = frappe.get_doc({"doctype": "Technician Details", "user_mail_id": user,
+		"name1": "V3 t35 " + user.split("@")[0][-8:]})
+	doc.flags.ignore_links = True
+	doc.insert(ignore_permissions=True)
+	cleanup.add("Technician Details", doc.name)
+	frappe.db.commit()
+	return user
+
+
+def _tabs(user):
+	from nhk.api import ops
+
+	me = _as(user, ops.whoami)
+	return {k: me[k] for k in ("is_technician", "is_office", "is_sales_person")}
+
+
+def test_t35_whoami_an_nhk_admin_alone_gets_the_office_tab(cleanup):
+	assert _tabs(_admin(cleanup)) == {"is_technician": False, "is_office": True, "is_sales_person": False}
+
+
+def test_t35_whoami_an_nhk_admin_who_is_a_sales_person_gets_no_office_tab(cleanup):
+	assert _tabs(_pcc(cleanup, "NHK Admin")) == {"is_technician": False, "is_office": False, "is_sales_person": True}
+
+
+def test_t35_whoami_an_nhk_admin_who_is_a_technician_keeps_the_office_tab(cleanup):
+	user = _make_technician(cleanup, _admin(cleanup))
+	assert _tabs(user) == {"is_technician": True, "is_office": True, "is_sales_person": False}
+
+
+def test_t35_whoami_an_nhk_admin_who_is_a_sales_person_and_a_technician_gets_no_office_tab(cleanup):
+	user = _make_technician(cleanup, _pcc(cleanup, "NHK Admin"))
+	assert _tabs(user) == {"is_technician": True, "is_office": False, "is_sales_person": True}
+
+
+def test_t35_whoami_a_sales_person_alone_gets_no_office_tab(cleanup):
+	assert _tabs(_pcc(cleanup)) == {"is_technician": False, "is_office": False, "is_sales_person": True}
+
+
+def test_t35_whoami_administrator_is_unchanged(cleanup):
+	"""Administrator was never given the Office tab (`is_office` refuses it), and still is not."""
+	assert _tabs("Administrator") == {"is_technician": False, "is_office": False, "is_sales_person": False}
+
+
+def test_t35_a_disabled_sales_person_record_does_not_hide_the_office_tab(cleanup):
+	"""The same Sales Person test `is_sales_person` uses: a disabled record is no Sales Person."""
+	from test_sales_person import _sales_login
+
+	user, sales_person = _sales_login(cleanup)
+	_grant(user, "NHK Admin")
+	frappe.db.set_value("Sales Person", sales_person, "enabled", 0)
+	frappe.db.commit()
+	assert _tabs(user) == {"is_technician": False, "is_office": True, "is_sales_person": False}
+
+
+def test_t35_the_office_gate_on_the_endpoints_still_lets_an_nhk_admin_who_is_a_sales_person_through(cleanup):
+	"""Only what the app is told changes. The endpoints' gate stays the role: an NHK Admin's rights are the
+	same as before, on the desk and through the API."""
+	from nhk.api.ops import is_office, require_office
+
+	user = _pcc(cleanup, "NHK Admin")
+	_as(user, require_office)
+	assert is_office(user) is False
 
 
 
@@ -307,6 +414,41 @@ def test_one_order_has_its_customer_items_what_is_owed_and_its_visits(cleanup):
 	assert not set(o) & {"payment_entries", "journal_entries", "docstatus"}, set(o)
 	assert [v["name"] for v in result["visits"]] == [v["name"] for v in visits.for_sales_order(order)]
 	assert not set(o) & {"per_billed", "per_delivered", "skip_delivery_note", "has_undelivered_item"}, set(o)
+
+
+def test_sales_order_returns_pickup_remark_and_reason_when_set_and_none_when_blank(cleanup):
+	from nhk.api import ops
+
+	order = frappe.db.get_value("Sales Order", {"docstatus": 1}, "name")
+	assert order
+	orig = frappe.db.get_value(
+		"Sales Order", order, ["pickup_remark", "pickup_reason"], as_dict=True
+	)
+	try:
+		frappe.db.set_value(
+			"Sales Order",
+			order,
+			{
+				"pickup_remark": "  Call son before arriving\nBring CPAP bag  ",
+				"pickup_reason": "Patient recovered",
+			},
+			update_modified=False,
+		)
+		o = _as(office_only(), ops.sales_order, order)["order"]
+		assert o["pickup_remark"] == "Call son before arriving\nBring CPAP bag", o
+		assert o["pickup_reason"] == "Patient recovered", o
+
+		frappe.db.set_value(
+			"Sales Order",
+			order,
+			{"pickup_remark": "   \n  ", "pickup_reason": ""},
+			update_modified=False,
+		)
+		blank = _as(office_only(), ops.sales_order, order)["order"]
+		assert blank["pickup_remark"] is None, blank
+		assert blank["pickup_reason"] is None, blank
+	finally:
+		frappe.db.set_value("Sales Order", order, orig, update_modified=False)
 
 
 def test_a_draft_order_cannot_be_opened(cleanup):
@@ -600,28 +742,60 @@ def _board(group, **kwargs):
 			return rows, page["counts"]
 
 
-def _tab_of(so):
+def _tabs_of(so):
+	"""Every Pickups tab that lists `so`, and its row on the first."""
 	from nhk.api.ops import PICKUP_TABS
 
+	tabs, found = [], None
 	for tab in PICKUP_TABS:
 		row = next((r for r in _board(tab, search=so)[0] if r["sales_order_id"] == so), None)
 		if row:
-			return tab, row
-	return None, None
+			tabs.append(tab)
+			found = found or row
+	return tabs, found
 
 
-def test_every_rental_out_with_a_patient_is_on_exactly_one_tab(cleanup):
-	from nhk.api.ops import PICKUP_ORDER_STATUSES, PICKUP_TABS
+def _tab_of(so):
+	"""The tab of the pickup's own state that lists `so` (To Assign or Assigned), and its row: With Patient,
+	which lists both, is left out."""
+	tabs, row = _tabs_of(so)
+	own = [tab for tab in tabs if tab != "With Patient"]
+	assert len(own) <= 1, tabs
+	return (own[0], row) if own else (None, None)
 
-	seen = []
-	for tab in PICKUP_TABS:
+
+def _open_pickup_orders():
+	return set(frappe.get_all("Technician Visit Entry", filters={"type": "Pickup", "status": "Assigned"},
+							  pluck="sales_order_id"))
+
+
+def test_with_patient_is_every_order_to_assign_or_assigned(cleanup):
+	"""V3 ticket 38: With Patient is To Assign + Assigned. To Assign and Assigned share no order."""
+	boards = {}
+	for tab in ("To Assign", "With Patient", "Assigned"):
 		rows, counts = _board(tab, limit=50)
 		assert len(rows) == counts[tab], (tab, len(rows), counts[tab])
-		assert all(r["group"] == tab for r in rows)
-		seen += [r["sales_order_id"] for r in rows]
-	expected = frappe.get_all("Sales Order", filters={
-		"docstatus": 1, "order_type": "Rental", "status": ("in", PICKUP_ORDER_STATUSES)}, pluck="name")
-	assert sorted(seen) == sorted(expected), (len(seen), len(expected))
+		boards[tab] = [r["sales_order_id"] for r in rows]
+	assert not set(boards["To Assign"]) & set(boards["Assigned"])
+	assert sorted(boards["With Patient"]) == sorted(boards["To Assign"] + boards["Assigned"]), (
+		len(boards["With Patient"]), len(boards["To Assign"]), len(boards["Assigned"]))
+	assert counts["With Patient"] == counts["To Assign"] + counts["Assigned"], counts
+
+
+def test_every_order_ready_for_pickup_is_with_the_patient_and_no_other_unless_its_pickup_is_out(cleanup):
+	"""V3 ticket 38: the board lists every rental marked Ready for Pickup, and of the others only those a
+	technician has the pickup of."""
+	from nhk.api.ops import PICKUP_ORDER_STATUSES
+
+	rows, _counts = _board("With Patient", limit=50)
+	shown = {r["sales_order_id"]: r for r in rows}
+	ready = set(frappe.get_all("Sales Order", filters={
+		"docstatus": 1, "order_type": "Rental", "status": "Ready for Pickup"}, pluck="name"))
+	assert ready <= set(shown), sorted(ready - set(shown))
+	out = _open_pickup_orders()
+	strays = [so for so, r in shown.items() if r["order_status"] != "Ready for Pickup" and so not in out]
+	assert not strays, strays
+	assert all(r["order_status"] in PICKUP_ORDER_STATUSES for r in rows)
 
 
 def test_with_patient_is_soonest_end_date_first(cleanup):
@@ -630,11 +804,23 @@ def test_with_patient_is_soonest_end_date_first(cleanup):
 	assert ends == sorted(ends)
 
 
-def test_an_active_rental_is_with_the_patient_and_offers_assign_pickup(cleanup):
+def test_an_active_rental_not_ready_for_pickup_is_on_no_tab(cleanup):
+	"""V3 ticket 38: an Active rental nobody marked Ready for Pickup is off the board; the order still offers
+	Assign Pickup."""
+	from nhk.api import ops
+
 	so = _rental(cleanup)
 	_delivered(cleanup, so)
-	tab, row = _tab_of(so)
-	assert tab == "With Patient" and row["actions"] == ["assign_pickup"], (tab, row and row["actions"])
+	assert _tabs_of(so) == ([], None)
+	assert "assign_pickup" in _as(office_only(), ops.sales_order, so)["actions"]
+
+
+def test_a_rental_ready_for_pickup_is_to_assign_and_with_the_patient(cleanup):
+	so = _rental(cleanup, status="Ready for Pickup")
+	_delivered(cleanup, so)
+	tabs, row = _tabs_of(so)
+	assert tabs == ["To Assign", "With Patient"], tabs
+	assert row["group"] == "To Assign" and row["actions"] == ["assign_pickup"], row
 	assert row["is_sleep_study"] is False
 
 
@@ -659,7 +845,7 @@ def test_assigning_a_pickup_readies_the_order_with_the_reason_the_office_picked(
 		"Pickup", ASSIGNEE, "Order", "Afternoon", "Pending"), visit.as_dict()
 	assert visit.owner == visit.assigned_by == office
 	assert result["order_status"] == "Ready for Pickup"
-	assert _tab_of(so)[0] == "Assigned"
+	assert _tabs_of(so)[0] == ["With Patient", "Assigned"]
 
 
 def test_a_pickup_without_a_remark_says_who_assigned_it_from_the_app(cleanup):
@@ -698,8 +884,9 @@ def test_a_rejected_pickup_goes_back_to_to_assign(cleanup):
 	finally:
 		frappe.set_user("Administrator")
 
-	tab, row = _tab_of(so)
-	assert tab == "To Assign" and row["pickup"]["technician_response"] == "Rejected", (tab, row and row["pickup"])
+	tabs, row = _tabs_of(so)
+	assert tabs == ["To Assign", "With Patient"] and row["pickup"]["technician_response"] == "Rejected", (
+		tabs, row and row["pickup"])
 	# The pickup visit still exists: it is reassigned (issue 05), not assigned again.
 	assert "assign_pickup" not in row["actions"]
 
@@ -970,14 +1157,28 @@ def test_only_the_office_sees_and_moves_visits(cleanup):
 def test_sleep_study_pickups_are_the_desk_blocks_rows_with_actions(cleanup):
 	from nhk.api import office, ops
 
-	so = _rental(cleanup)
+	so = _rental(cleanup, status="Ready for Pickup")
 	_delivered(cleanup, so, category="Sleep Study Level 2")
 	phone = _office(ops.sleep_study_pickups)
 	desk = _office(office.sleep_study_pickups)
 	assert [r["sales_order_id"] for r in phone["rows"]] == [r["sales_order_id"] for r in desk["rows"]]
 	assert phone["counts"] == desk["counts"]
 	row = next(r for r in phone["rows"] if r["sales_order_id"] == so)
-	assert row["group"] == "With Patient" and row["actions"] == ["assign_pickup"], row
+	assert row["group"] == "To Assign" and row["actions"] == ["assign_pickup"], row
+
+
+def test_sleep_study_pickups_leave_out_a_study_not_ready_for_pickup(cleanup):
+	"""V3 ticket 38: With Patient is To Assign + Assigned, so a study nobody marked Ready for Pickup is on no
+	tab."""
+	from nhk.api import ops
+
+	so = _rental(cleanup)
+	_delivered(cleanup, so, category="Sleep Study Level 2")
+	board = _office(ops.sleep_study_pickups)
+	assert so not in [r["sales_order_id"] for r in board["rows"]]
+	counts = board["counts"]
+	assert counts["With Patient"] == counts["To Assign"] + counts["Assigned"] == len(board["rows"]), (
+		counts, len(board["rows"]))
 
 
 def test_a_sleep_study_pickup_needs_no_reason_and_gets_the_studys(cleanup):
@@ -1158,10 +1359,11 @@ def test_office_rows_and_the_order_carry_the_revenue_reports_kind(cleanup):
 	assert _as(office_only(), ops.sales_order, studies[0]["name"])["order"]["kind"] == report.SLEEP_STUDY
 
 
-def test_a_partially_closed_rental_is_on_the_pickups_board_and_assignable(cleanup):
+def test_a_partially_closed_rental_is_assignable_from_the_orders_list(cleanup):
+	"""V3 ticket 18 (B4). Since V3 ticket 38 it is off the Pickups board until it is marked Ready for Pickup, as
+	an Active rental is."""
 	so = _rental(cleanup, status="Partially Closed")
-	tab, row = _tab_of(so)
-	assert tab == "With Patient" and row["actions"] == ["assign_pickup"], (tab, row and row["actions"])
+	assert _tabs_of(so) == ([], None)
 	month = str(frappe.db.get_value("Sales Order", so, "transaction_date"))[:7]
 	listed = next(r for r in _list(month=month, search=so)["rows"] if r["name"] == so)
 	assert listed["actions"] == ["assign_pickup"], listed
@@ -1179,6 +1381,178 @@ def test_pickups_due_takes_every_rental_out_with_a_patient(cleanup):
 	statuses = set(frappe.get_all("Sales Order", filters={"name": ("in", names)}, pluck="status"))
 	assert statuses <= set(ops.PICKUP_ORDER_STATUSES), statuses
 
+
+# --------------------------------------------------------------------------
+# V3 ticket 40: the Pickups board reads only the orders it shows
+# --------------------------------------------------------------------------
+
+#: The Pickups board's orders before V3 ticket 40: every rental out with a patient, each with its latest
+#: delivery, read whether or not it is on a tab.
+_OLD_PICKUPS = """select so.name as sales_order_id, so.status as order_status, d.name as delivery_visit,
+		d.technician_category
+	from `tabSales Order` so
+	left join `tabTechnician Visit Entry` d on d.name = (
+		select d2.name from `tabTechnician Visit Entry` d2
+		where d2.sales_order_id = so.name and d2.type = 'Delivery'
+		order by d2.creation desc limit 1)
+	where so.docstatus = 1 and so.order_type = 'Rental' and so.status in %(statuses)s"""
+
+
+def _old_pickup_tabs():
+	"""Each tab's orders as the board listed them before V3 ticket 40, in the board's own order."""
+	from nhk.api import office, ops
+
+	orders = frappe.db.sql(_OLD_PICKUPS, {"statuses": ops.PICKUP_ORDER_STATUSES}, as_dict=True)
+	pickups = office._open_pickups([o.sales_order_id for o in orders])
+	tabs = {tab: [] for tab in ops.PICKUP_TABS}
+	for order in orders:
+		pickup = pickups.get(order.sales_order_id)
+		tab = office.pickup_group(order.order_status, pickup)
+		if tab:
+			row = (order.sales_order_id, tab, order.delivery_visit, order.technician_category, pickup and pickup.name)
+			tabs[tab].append(row)
+			tabs[office.WITH_PATIENT].append(row)
+	return {tab: sorted(rows) for tab, rows in tabs.items()}
+
+
+def test_the_pickups_board_shows_the_same_rows_as_before(cleanup):
+	"""V3 ticket 40: each tab lists exactly the orders it listed before, with the same delivery and pickup and
+	the same counts: every kind of rental (`test_pickup._every_kind_of_rental`), and every real order on this
+	site."""
+	from test_pickup import _every_kind_of_rental
+
+	from nhk.api import ops
+
+	orders = _every_kind_of_rental(cleanup)
+	old = _old_pickup_tabs()
+	for tab in ops.PICKUP_TABS:
+		rows, counts = _board(tab, limit=100)
+		got = sorted((r["sales_order_id"], r["group"], r["delivery_visit"], r["technician_category"],
+			r["pickup"] and r["pickup"]["name"]) for r in rows)
+		assert got == old[tab], (tab, sorted(set(old[tab]) - set(got)), sorted(set(got) - set(old[tab])))
+		assert counts == {t: len(old[t]) for t in ops.PICKUP_TABS}, (counts, {t: len(old[t]) for t in old})
+	assert orders["active"] not in {row[0] for row in old["With Patient"]}
+	assert orders["partly_out"] in {row[0] for row in old["Assigned"]}
+
+
+def test_the_pickups_board_reads_only_the_orders_it_shows(cleanup):
+	"""V3 ticket 40: an Active or Partially Closed rental with no pickup out and not marked Ready for Pickup is
+	on no tab, so the board does not read it, nor look up its delivery; a search reads only the orders it
+	finds on a tab too."""
+	from test_pickup import _every_kind_of_rental, _orders_read
+
+	from nhk.api import ops
+
+	orders = _every_kind_of_rental(cleanup)
+	for search in (None, orders["active"]):
+		page, read, _query = _orders_read(lambda: _as(office_only(), ops.pickups, group="With Patient",
+			limit=100, search=search))
+		assert sorted(read) == sorted(r["sales_order_id"] for r in page["rows"]), search
+		assert page["counts"]["With Patient"] == len(read), (page["counts"], len(read))
+		assert orders["active"] not in read, search
+		if search is None:
+			assert {orders["ready"], orders["partly_out"]} <= set(read), read
+
+
+def test_sales_order_returns_order_form_pcc_and_doctor_details(cleanup):
+	from nhk.api import ops
+
+	order = frappe.db.get_value("Sales Order", {"docstatus": 1}, "name")
+	assert order
+
+	sp_row = frappe.db.sql(
+		"""
+		select sp.name, coalesce(
+			nullif(trim(e.cell_number), ''),
+			nullif(trim(u.mobile_no), ''),
+			nullif(trim(u.phone), '')
+		) as mobile
+		from `tabSales Person` sp
+		left join `tabEmployee` e on e.name = sp.employee
+		left join `tabUser` u on u.name = e.user_id
+		where sp.enabled = 1 and sp.is_group = 0
+			and coalesce(
+				nullif(trim(e.cell_number), ''),
+				nullif(trim(u.mobile_no), ''),
+				nullif(trim(u.phone), '')
+			) is not null
+		limit 1
+		""",
+		as_dict=True,
+	)
+	assert sp_row
+	sp_name, sp_mobile = sp_row[0].name, sp_row[0].mobile
+
+	meta = frappe.get_meta("Sales Order")
+	of_fields = [
+		f.fieldname
+		for f in meta.fields
+		if f.fieldname.startswith("custom_of_")
+		and f.fieldtype not in ("Section Break", "Column Break", "Tab Break")
+	]
+	orig_fields = [
+		"sales_person",
+		"custom_pcc_remarks",
+		"custom_referrer_name",
+		"custom_referrer_hospital",
+		"start_date",
+		*of_fields,
+	]
+	orig = frappe.db.get_value("Sales Order", order, orig_fields, as_dict=True)
+
+	try:
+		blank_of = {f: None for f in of_fields}
+		frappe.db.set_value(
+			"Sales Order",
+			order,
+			{
+				**blank_of,
+				"sales_person": sp_name,
+				"custom_pcc_remarks": "  Deliver after 6 PM  ",
+				"custom_referrer_name": "  Dr. Rao  ",
+				"custom_referrer_hospital": "  Fortis  ",
+				"start_date": "2026-12-24",
+				"custom_of_kind": "Diagnostic Study",
+				"custom_of_test": "Sleep Study Test",
+				"custom_of_height": "170 cm",
+				"custom_of_weight": "74 kg",
+				"custom_of_age": "48",
+				"custom_of_gender": "Female",
+				"custom_of_sleep_time": "23:00:00",
+				"custom_of_wake_time": "06:30:00",
+				"custom_of_study_date": "2026-12-25",
+				"custom_of_symptoms": "Snoring",
+			},
+			update_modified=False,
+		)
+		o = _as(office_only(), ops.sales_order, order)["order"]
+		assert o["sales_person"] == sp_name, o
+		assert o["sales_person_mobile"] == sp_mobile, o
+		assert o["pcc_remarks"] == "Deliver after 6 PM", o
+		assert o["doctor_name"] == "Dr. Rao", o
+		assert o["hospital_name"] == "Fortis", o
+		assert o["start_date"] == "2026-12-24", o
+		form = o["form"]
+		assert form["height"] == "170 cm" and form["weight"] == "74 kg", form
+		assert form["sleep_time"] == "11:00 PM" and form["wake_time"] == "6:30 AM", form
+		assert form["symptoms"] == "Snoring", form
+		assert not any(k.startswith("custom_referrer") for k in o), o
+		for forbidden in ("requests", "reminders", "timeline"):
+			assert forbidden not in o, (forbidden, o)
+
+		# Blank form -> {}
+		frappe.db.set_value(
+			"Sales Order",
+			order,
+			{**blank_of, "sales_person": None, "custom_pcc_remarks": "  "},
+			update_modified=False,
+		)
+		blank = _as(office_only(), ops.sales_order, order)["order"]
+		assert blank["form"] == {}, blank
+		assert blank["sales_person"] is None and blank["sales_person_mobile"] is None, blank
+		assert blank["pcc_remarks"] is None, blank
+	finally:
+		frappe.db.set_value("Sales Order", order, orig, update_modified=False)
 
 if __name__ == "__main__":
 	import harness
