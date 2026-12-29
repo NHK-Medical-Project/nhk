@@ -104,7 +104,7 @@ def _free_devices(doc):
 		elif doc.status in DEVICES_BACK or row_status in NOT_LEFT_YET:
 			release(code, _("Released when {0} was set to {1}.").format(doc.name, doc.status))
 		else:
-			frappe.msgprint(_("{0} was {1} on {2}, so it was not set Available. When it is back in the office, an NHK Record Fixer can free it with Device Check on the Item.").format(
+			frappe.msgprint(_("{0} was {1} on {2}, so it was not set Available. When it is back in the office, a System Manager can free it with Device Check on the Item.").format(
 				code, row_status, doc.name))
 
 

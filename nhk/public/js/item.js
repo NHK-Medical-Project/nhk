@@ -1,8 +1,8 @@
-// Item: Device Check, for NHK Record Fixers (`nhk.api.device_check`).
+// Item: Device Check, for NHK Record Fixers and System Managers (`nhk.api.device_check`).
 //
 // Shows where a device really is (its own status, every submitted order that lists
-// it, the open visits that reserve it), what disagrees, and a button for each fix the
-// server says is safe. The server checks the role and the fix again.
+// it, the open visits that reserve it), what disagrees, and, for a System Manager only, a
+// button for each fix the server says is safe. The server checks the role and the fix again.
 
 frappe.provide("nhk.device_check");
 
@@ -46,11 +46,12 @@ Object.assign(nhk.device_check, {
 		const none = (text) => `<p class="text-muted">${text}</p>`;
 
 		const device = data.device;
+		const corrects = frappe.user.has_role("System Manager");
 		const findings = data.findings.length
 			? data.findings.map((f, i) => `
 				<div class="flex justify-between align-items-center border rounded p-3 mb-2">
 					<div class="mr-3">${esc(f.problem)}</div>
-					${f.fix ? `<button class="btn btn-sm btn-primary" data-fix="${i}">${esc(f.label)}</button>` : ""}
+					${f.fix && corrects ? `<button class="btn btn-sm btn-primary" data-fix="${i}">${esc(f.label)}</button>` : ""}
 				</div>`).join("")
 			: none(__("Nothing disagrees. The device, its orders and its visits match."));
 

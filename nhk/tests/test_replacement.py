@@ -38,7 +38,8 @@ def _order(cleanup, child_status):
 											 "custom_product_type": found.product_type1},
 							pluck="name", order_by="name asc", limit=50)
 	from nhk.api.order_steps import device_out_elsewhere
-	spares = [s for s in spares if not device_out_elsewhere(s, found.so)][:2]
+	# Its own device may read Available, and is no spare for itself.
+	spares = [s for s in spares if s != found.item_code and not device_out_elsewhere(s, found.so)][:2]
 
 	cleanup.restore("Sales Order", found.so, "status")
 	for field in ROW_FIELDS:

@@ -3,7 +3,7 @@
 A device's Item, its order rows, the orders and the visits each keep their own status.
 When they disagreed, only a developer could put it right. The Device Check button on the
 Item (`nhk/public/js/item.js`) shows an NHK Record Fixer all of them and what is wrong, and
-offers a fix only where the records themselves show it is safe (owner, 29 Dec). The
+offers a System Manager a fix only where the records themselves show it is safe (owner, 29 Dec). The
 Devices to Check report lists the same findings for every device.
 
 `findings` decides both what is wrong and which fix may be offered, and `fix` does only
@@ -33,9 +33,10 @@ from nhk.api.order_closing import ROW_STATUS
 from nhk.api.order_steps import CLOSED, DEVICE_OUT, ROW_DONE
 from nhk.api.renewal_cancel import HELD, linked_orders
 
-#: Who may see faulty records and correct them (owner, 29 Dec): this role's holders, granted by the owner,
-#: and System Manager.
-FIXERS = ("NHK Record Fixer", "System Manager")
+#: Who may correct a faulty record: System Manager only (owner, 29 Dec).
+CORRECTOR = "System Manager"
+#: Who may see faulty records and why: the role the owner grants for it, and System Manager.
+VIEWERS = ("NHK Record Fixer", CORRECTOR)
 VISIT = "Technician Visit Entry"
 
 #: Rows whose device is with the patient or on its way back: its Item is Rented Out.
@@ -50,9 +51,14 @@ FIXES = {
 }
 
 
-def assert_fixer():
-	if set(FIXERS).isdisjoint(frappe.get_roles()):
-		frappe.throw(_("Only an NHK Record Fixer can see or correct faulty records."), frappe.PermissionError)
+def assert_viewer():
+	if set(VIEWERS).isdisjoint(frappe.get_roles()):
+		frappe.throw(_("Only an NHK Record Fixer or a System Manager can see faulty records."), frappe.PermissionError)
+
+
+def assert_corrector():
+	if CORRECTOR not in frappe.get_roles():
+		frappe.throw(_("Only a System Manager can correct faulty records."), frappe.PermissionError)
 
 
 # ---------------------------------------------------------------------------
@@ -207,7 +213,7 @@ def check(item_code):
 	"""Everything the Device Check dialog shows for one device: `device`, every submitted
 	order that lists it (`orders`), the open visits that reserve it (`visits`) and what is
 	wrong with the fixes offered (`findings`)."""
-	assert_fixer()
+	assert_viewer()
 	device = _device(item_code)
 	found = findings(device)
 	return {
@@ -256,7 +262,7 @@ def devices_to_check():
 def fix(item_code, action, target, reason, in_office=0):
 	"""Do one fix `check` offered: `action` (a key of `FIXES`) on its `target`. Refused
 	unless it is still offered now. Returns the device checked again."""
-	assert_fixer()
+	assert_corrector()
 	reason = cstr(reason).strip()
 	if not reason:
 		frappe.throw(_("Give a reason."))

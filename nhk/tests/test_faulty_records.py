@@ -72,15 +72,16 @@ def _give_role(cleanup, user):
 	frappe.clear_cache(user=user)
 
 
-def test_only_a_record_fixer_or_system_manager_may_see_or_correct(cleanup):
+def test_a_record_fixer_may_look_and_only_a_system_manager_correct(cleanup):
 	from nhk.api import device_check
 
 	so, _row_name, device, _spares = _rental(cleanup)
-	calls = [lambda k=k: faulty_records.records(k) for k in faulty_records.KINDS]
-	calls += [lambda k=k: faulty_records.fix(k, so, "x", "x", REASON) for k in faulty_records.KINDS]
-	calls += [lambda: device_check.check(device), lambda: device_check.fix(device, "set_available", device, REASON, 1)]
+	look = [lambda k=k: faulty_records.records(k) for k in faulty_records.KINDS]
+	look += [lambda: faulty_records.records("devices", "x"), lambda: device_check.check(device)]
+	correct = [lambda k=k: faulty_records.fix(k, so, "x", "x", REASON) for k in faulty_records.KINDS]
+	correct += [lambda: device_check.fix(device, "set_available", device, REASON, 1)]
 
-	def refused(user):
+	def refused(user, calls):
 		count = 0
 		for call in calls:
 			try:
@@ -92,20 +93,108 @@ def test_only_a_record_fixer_or_system_manager_may_see_or_correct(cleanup):
 		return count
 
 	admin = _user("NHK Admin", without=(ROLE, "System Manager"))
-	assert refused(admin) == len(calls), "an NHK Admin without the role got in"
-	assert refused(_user("System Manager")) == 0
+	assert (refused(admin, look), refused(admin, correct)) == (len(look), len(correct)), "an NHK Admin got in"
+	manager = _user("System Manager")
+	assert (refused(manager, look), refused(manager, correct)) == (0, 0)
 	_give_role(cleanup, admin)
 	try:
-		assert refused(admin) == 0, "the role does not let its holder in"
+		assert (refused(admin, look), refused(admin, correct)) == (0, len(correct)), "a Record Fixer only looks"
 	finally:
 		frappe.db.delete("Has Role", {"parent": admin, "role": ROLE})
 		frappe.clear_cache(user=admin)
+
+
+def test_a_record_fixer_cannot_do_a_fix_that_a_system_manager_can(cleanup):
+	"""A real fix, offered to both."""
+	so, _row_name, _device, _spares = _rental(cleanup)
+	frappe.db.set_value(ORDER, so, "item_name", "Old Device (OLD-1)", update_modified=False)
+	fixer = _user("NHK Admin", without=(ROLE, "System Manager"))
+	_give_role(cleanup, fixer)
+	record = next(r for r in _as(fixer, faulty_records.records, "item_name") if r["name"] == so)
+	try:
+		try:
+			_as(fixer, _fix, record)
+		except frappe.PermissionError:
+			pass
+		else:
+			raise AssertionError("a Record Fixer corrected it")
+		assert frappe.db.get_value(ORDER, so, "item_name") == "Old Device (OLD-1)"
+		_as(_user("System Manager"), _fix, record)
+		assert frappe.db.get_value(ORDER, so, "item_name") == record["target"]
+	finally:
+		_drop_trail(cleanup, so)
+		frappe.db.delete("Has Role", {"parent": fixer, "role": ROLE})
+		frappe.clear_cache(user=fixer)
+
+
+def test_the_buttons_are_only_drawn_for_a_system_manager(cleanup):
+	script = _shipped("Custom HTML Block", "Faulty Records")["script"]
+	item = open(frappe.get_app_path("nhk", "public", "js", "item.js")).read()
+	for source in (script, item):
+		assert 'const corrects = frappe.user.has_role("System Manager");' in source
+	assert "${corrects ? `<td>${r.fix" in script and script.count("data-row=") == 1
+	assert "f.fix && corrects ? `<button" in item and item.count("data-fix=") == 1
 
 
 def test_an_unknown_kind_or_a_missing_name_is_refused(cleanup):
 	assert _refused(faulty_records.records, "payments")
 	for name in ("", "SAL-ORD-NO-SUCH-ORDER"):
 		assert _refused(faulty_records.fix, "gst", name, "add_gst", "1", REASON), name
+
+
+# ---------------------------------------------------------------------------
+# search
+# ---------------------------------------------------------------------------
+
+
+def _finds(kind, name, *texts):
+	"""Each of `texts`, in part, in another case and with other spacing, finds record `name`."""
+	for text in texts:
+		assert text, (kind, name, texts)
+		for asked in (text, text.upper(), text.lower(), "  %s " % text.replace(" ", "  "), text[1:-1] or text):
+			assert name in {r["name"] for r in faulty_records.records(kind, asked)}, (kind, name, asked)
+	assert not [r for r in faulty_records.records(kind, "no such text 4711") if r["name"] == name]
+
+
+def _about(so):
+	"""Order `so`, its customer's name, and its first row's item code and name."""
+	row = frappe.get_all("Sales Order Item", filters={"parent": so}, fields=["item_code", "item_name"],
+		order_by="idx", limit=1)[0]
+	return so, frappe.db.get_value(ORDER, so, "customer_name"), row.item_code, row.item_name
+
+
+def test_search_finds_a_device_by_code_name_order_and_customer(cleanup):
+	so, _row_name, device, _spares = _rental(cleanup)
+	_hold(device, so, "Available")  # out with the patient
+	_finds("devices", device, *_about(so))
+	record = next(r for r in faulty_records.records("devices", device) if r["sales_order"] == so)
+	assert record["customer_name"] == frappe.db.get_value(ORDER, so, "customer_name"), record
+
+
+def test_search_finds_a_visit_by_either_device_its_order_and_customer(cleanup):
+	so, row, _device, spares = _rental(cleanup)
+	visit = _schedule(cleanup, so, row, spares[0])["name"]
+	_due(visit, 9)
+	_finds("visits", visit, visit, spares[0], frappe.db.get_value("Item", spares[0], "item_name"), *_about(so))
+
+
+def test_search_finds_an_order_without_gst_by_all_its_items(cleanup):
+	with _Untaxed(cleanup, "Sales") as order:
+		_finds("gst", order.name, *_about(order.name), *(r.item_code for r in order.was.items))
+
+
+def test_search_finds_an_order_by_its_old_and_new_item_name(cleanup):
+	so, _row_name, _device, _spares = _rental(cleanup)
+	frappe.db.set_value(ORDER, so, "item_name", "Old Device (OLD-1)", update_modified=False)
+	_finds("item_name", so, "Old Device (OLD-1)", *_about(so))
+
+
+def test_a_search_does_not_match_across_two_fields_and_an_empty_one_finds_all(cleanup):
+	record = faulty_records._record("SAL-1", "problem", search=("Air  Apex", None, "Ravi Kumar"))
+	assert faulty_records.matches(record, "air apex") and faulty_records.matches(record, "RAVI")
+	assert not faulty_records.matches(record, "apex ravi") and not faulty_records.matches(record, "problem")
+	for empty in (None, "", "   "):
+		assert faulty_records.matches(record, empty)
 
 
 # ---------------------------------------------------------------------------
@@ -370,13 +459,22 @@ def test_the_block_and_the_report_filter_offer_every_kind_in_order(cleanup):
 		assert frappe.get_attr(path) in frappe.whitelisted, path
 
 
-def test_the_report_lists_the_records_of_its_kind(cleanup):
+def test_the_report_lists_one_kind_or_all_and_searches(cleanup):
 	from nhk.nhk.report.faulty_records.faulty_records import execute
 
-	for kind in faulty_records.KINDS:
+	listed = {kind: [r["name"] for r in faulty_records.records(kind)] for kind in faulty_records.KINDS}
+	for kind, names in listed.items():
 		columns, rows = execute({"kind": kind})
-		assert [r["name"] for r in rows] == [r["name"] for r in faulty_records.records(kind)], kind
+		assert [r["name"] for r in rows] == names, kind
 		assert not rows or {c["fieldname"] for c in columns} <= set(rows[0]), kind
+	assert [r["name"] for r in execute()[1]] == sum(listed.values(), [])
+
+	so, _row_name, device, _spares = _rental(cleanup)
+	_hold(device, so, "Available")
+	frappe.db.set_value(ORDER, so, "item_name", "Old Device (OLD-1)", update_modified=False)
+	rows = execute({"search": device.lower()})[1]
+	assert {"Devices", "Wrong Item Name"} <= {r["kind"] for r in rows}, rows
+	assert {device, so} <= {r["name"] for r in rows}, rows
 
 
 if __name__ == "__main__":

@@ -1,8 +1,11 @@
 """Faulty Records: every record the office may have to correct, why, and the safe fix.
 
 The desk workspace of the same name (its Custom HTML Block) and the Faulty Records report
-both read `records`, one `kind` at a time (`KINDS`). Only an NHK Record Fixer or a System
-Manager may see them or run a fix (`device_check.assert_fixer`; owner, 29 Dec).
+both read `records`, one `kind` at a time (`KINDS`). NHK Record Fixers and
+System Managers may see them; only a System Manager may run a fix (`device_check`; owner, 29 Dec).
+
+Each record carries `search_text`: the item codes and names, Sales Orders and customer names it is about,
+which the search box on the workspace and the report's Search filter look in (`matches`).
 
 * `devices`: a device whose status disagrees with its orders and visits. The findings and
   fixes are Device Check's (`nhk.api.device_check`).
@@ -26,7 +29,7 @@ from frappe import _
 from frappe.utils import add_days, cstr, date_diff, flt, fmt_money, format_date, today
 
 from nhk.api import device_check
-from nhk.api.device_check import assert_fixer
+from nhk.api.device_check import assert_corrector, assert_viewer
 
 ORDER = "Sales Order"
 VISIT = "Technician Visit Entry"
@@ -42,11 +45,22 @@ KINDS = {
 }
 
 
-def _record(name, problem, fix=None, target=None, label=None, **more):
-	"""One faulty record as the workspace and the report show it."""
+def _record(name, problem, fix=None, target=None, label=None, search=(), **more):
+	"""One faulty record as the workspace and the report show it. `search`: what it can be found by."""
 	return frappe._dict({"name": name, "problem": problem, "fix": fix, "target": target, "label": label,
 		"asks_in_office": False, "status": None, "sales_order": None, "customer_name": None, "technician": None,
-		"visit": None, **more})
+		"visit": None, "search_text": "\n".join(dict.fromkeys(_plain(s) for s in (name, *search) if s)), **more})
+
+
+def _plain(text):
+	"""`text` as searched: any case, any spacing."""
+	return " ".join(cstr(text).lower().split())
+
+
+def matches(record, search):
+	"""Whether `search` is part of any one thing `record` can be found by. The workspace does the same in the
+	browser, on `search_text`."""
+	return _plain(search) in record["search_text"]
 
 
 # ---------------------------------------------------------------------------
@@ -55,20 +69,27 @@ def _record(name, problem, fix=None, target=None, label=None, **more):
 
 
 @frappe.whitelist()
-def records(kind):
+def records(kind, search=None):
 	"""The faulty records of one `kind`: each its `name`, `doctype`, the `problem` in words, and the `fix`
-	offered (with its `target` and button `label`) or None."""
-	assert_fixer()
+	offered (with its `target` and button `label`) or None. With `search`, only those it `matches`."""
+	assert_viewer()
 	doctype, find, _fix = _kind(kind)
-	return [{**r, "kind": kind, "doctype": doctype} for r in find()]
+	return [{**r, "kind": kind, "doctype": doctype} for r in find() if matches(r, search)]
 
 
 def _devices():
-	return [
-		_record(device.name, f.problem, f.fix, f.target, f.label, asks_in_office=f.asks_in_office,
-			status=device.status, sales_order=f.sales_order, visit=f.visit)
-		for device in device_check._load() for f in device_check.findings(device)
-	]
+	found = []
+	for device in device_check._load():
+		# Every order the device is tied to, and its customer.
+		customers = {r.sales_order: r.customer_name for r in device.rows}
+		customers.update({v.sales_order_id: v.customer_name for v in device.visits})
+		customers.update({o.name: o.customer_name for o in device.linked})
+		about = (device.item_name, device.customer_name, *customers, *customers.values())
+		for f in device_check.findings(device):
+			found.append(_record(device.name, f.problem, f.fix, f.target, f.label, about,
+				asks_in_office=f.asks_in_office, status=device.status, sales_order=f.sales_order, visit=f.visit,
+				customer_name=customers.get(f.sales_order)))
+	return found
 
 
 def _visits(name=None):
@@ -77,11 +98,15 @@ def _visits(name=None):
 		"""
 		select v.name, v.new_item, v.sales_order_id, v.technician_id, v.technician_name, v.slot,
 			coalesce(v.scheduled_datetime, v.creation) as due, so.customer_name, i.status as device_status,
+			i.item_name as new_name, vi.item_code as old_item, old.item_name as old_name,
 			(select c.name from `tabTechnician Check In` c where c.visit_entry = v.name and c.kind = 'Visit'
 				and c.closed_at is null limit 1) as checkin
 		from `tabTechnician Visit Entry` v
 		left join `tabSales Order` so on so.name = v.sales_order_id
 		left join `tabItem` i on i.name = v.new_item
+		left join `tabTechnician Visit Item` vi on vi.parent = v.name and vi.parenttype = 'Technician Visit Entry'
+			and vi.idx = 1
+		left join `tabItem` old on old.name = vi.item_code
 		where v.type = 'Replacement' and v.status = 'Assigned'
 		  and date(coalesce(v.scheduled_datetime, v.creation)) <= %(due)s
 		  and (%(name)s is null or v.name = %(name)s)
@@ -97,7 +122,8 @@ def _visits(name=None):
 			# Someone may be standing at the patient's door with it.
 			problem += " " + _("The technician has arrived and not checked out; settle that first.")
 		fix = (None,) * 3 if v.checkin else ("cancel_visit", v.name, _("Cancel Replacement"))
-		found.append(_record(v.name, problem, *fix, status="Assigned", sales_order=v.sales_order_id, visit=v.name,
+		about = (v.new_item, v.new_name, v.old_item, v.old_name, v.sales_order_id, v.customer_name)
+		found.append(_record(v.name, problem, *fix, about, status="Assigned", sales_order=v.sales_order_id, visit=v.name,
 			customer_name=v.customer_name, technician=v.technician_name or v.technician_id))
 	return found
 
@@ -121,6 +147,12 @@ def _gst(name=None):
 		if any(flt(rate) for rate in json.loads(line.item_tax_rate or "{}").values()):
 			orders.setdefault(line.name, (line, []))[1].append(line.item_code)
 
+	# Every item of the order, not only the taxed ones, to be found by.
+	rows = {}
+	for row in frappe.get_all("Sales Order Item", filters={"parent": ("in", list(orders) or [""]),
+			"parenttype": ORDER}, fields=["parent", "item_code", "item_name"]):
+		rows.setdefault(row.parent, []).extend((row.item_code, row.item_name))
+
 	found = []
 	for order, items in orders.values():
 		problem = _("GST item {0}, but no tax lines: the order was billed without GST.").format(", ".join(items))
@@ -140,7 +172,8 @@ def _gst(name=None):
 					_money(doc.balance_amount, order))
 				# The new total is the target: if it is another by the time it is pressed, the fix is refused.
 				fix = ("add_gst", cstr(doc.rounded_total), _("Add GST"))
-		found.append(_record(order.name, problem, *fix, status=order.status, sales_order=order.name,
+		about = (order.customer_name, *rows[order.name])
+		found.append(_record(order.name, problem, *fix, about, status=order.status, sales_order=order.name,
 			customer_name=order.customer_name))
 	return found
 
@@ -164,6 +197,7 @@ def _item_name(name=None):
 		_record(o.name, _("The order shows {0}, but its rows say {1}.").format(
 			o.header or _("no item"), ", ".join(rows[o.name])),
 			"rebuild_item_name", ", ".join(rows[o.name]), _("Correct Item Name"),
+			(o.customer_name, o.header, *rows[o.name]),
 			status=o.status, sales_order=o.name, customer_name=o.customer_name)
 		for o in orders.values() if (o.header or "") != ", ".join(rows[o.name])
 	]
@@ -225,7 +259,7 @@ def _with_taxes(name):
 def fix(kind, name, action, target, reason, in_office=0):
 	"""Do the fix `records` offered for record `name`: its `action` on its `target`. Refused unless it is
 	still offered now."""
-	assert_fixer()
+	assert_corrector()
 	doctype, find, run = _kind(kind)
 	if kind == "devices":
 		device_check.fix(name, action, target, reason, in_office)

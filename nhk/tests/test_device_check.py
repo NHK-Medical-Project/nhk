@@ -73,10 +73,10 @@ def _spare(cleanup):
 # ---------------------------------------------------------------------------
 
 
-def test_only_a_fixer_may_check_or_fix(cleanup):
-	"""An NHK Admin no longer may (owner, 29 Dec). The role itself: `test_faulty_records`."""
+def test_only_the_roles_may_check_and_only_a_system_manager_fix(cleanup):
+	"""Not an NHK Admin (owner, 29 Dec). A Record Fixer, who may only look: `test_faulty_records`."""
 	_so, _row_name, device, _spares = _rental(cleanup)
-	other = _user("NHK Admin", without=device_check.FIXERS)
+	other = _user("NHK Admin", without=device_check.VIEWERS)
 	admin = _user("System Manager")
 	for user, allowed in ((other, False), (admin, True)):
 		frappe.set_user(user)
@@ -278,10 +278,10 @@ def test_the_list_shows_what_each_devices_check_shows(cleanup):
 		assert [r["problem"] for r in rows if r["item_code"] == code] == [f.problem for f in _found(code)], code
 
 
-def test_the_app_ships_the_report_for_fixers(cleanup):
+def test_the_app_ships_the_report_for_its_viewers(cleanup):
 	path = frappe.get_app_path("nhk", "nhk", "report", "devices_to_check", "devices_to_check.json")
 	report = json.load(open(path))
-	assert (report["ref_doctype"], [r["role"] for r in report["roles"]]) == ("Item", list(device_check.FIXERS))
+	assert (report["ref_doctype"], [r["role"] for r in report["roles"]]) == ("Item", list(device_check.VIEWERS))
 
 
 def test_the_item_form_loads_the_button_and_calls_real_methods(cleanup):

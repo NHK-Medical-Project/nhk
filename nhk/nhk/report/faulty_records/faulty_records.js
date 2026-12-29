@@ -6,13 +6,17 @@ frappe.query_reports["Faulty Records"] = {
 			label: __("Kind"),
 			fieldtype: "Select",
 			options: [
+				{ value: "", label: __("All kinds") },
 				{ value: "devices", label: __("Devices") },
 				{ value: "visits", label: __("Overdue replacements") },
 				{ value: "gst", label: __("Orders without GST") },
 				{ value: "item_name", label: __("Wrong Item Name") },
 			],
-			default: "devices",
-			reqd: 1,
+		},
+		{
+			fieldname: "search",
+			label: __("Search item, order or customer"),
+			fieldtype: "Data",
 		},
 	],
 };

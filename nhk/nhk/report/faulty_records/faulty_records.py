@@ -1,7 +1,7 @@
-"""Faulty Records: one kind of record to correct, and why (`nhk.api.faulty_records`).
+"""Faulty Records: the records to correct, of one kind or all, and why (`nhk.api.faulty_records`).
 
-The same rows as the Faulty Records workspace, to filter, sort and export. They are
-corrected on the workspace.
+The same rows as the Faulty Records workspace, to filter, sort and export. A System
+Manager corrects them on the workspace.
 """
 
 from frappe import _
@@ -10,13 +10,18 @@ from nhk.api import faulty_records
 
 
 def execute(filters=None):
-	kind = (filters or {}).get("kind") or next(iter(faulty_records.KINDS))
-	return columns(), [{**r, "label": r["label"] or _("No button: check it first")} for r in faulty_records.records(kind)]
+	filters = filters or {}
+	kinds = [filters["kind"]] if filters.get("kind") else faulty_records.KINDS
+	return columns(), [
+		{**r, "kind": _(faulty_records.KINDS[kind]), "label": r["label"] or _("No fix here: check it first")}
+		for kind in kinds for r in faulty_records.records(kind, filters.get("search"))
+	]
 
 
 def columns():
 	return [
 		{"fieldname": "doctype", "label": _("Type"), "fieldtype": "Data", "hidden": 1},
+		{"fieldname": "kind", "label": _("Kind"), "fieldtype": "Data", "width": 150},
 		{"fieldname": "name", "label": _("Record"), "fieldtype": "Dynamic Link", "options": "doctype", "width": 180},
 		{"fieldname": "status", "label": _("Status"), "fieldtype": "Data", "width": 130},
 		{"fieldname": "problem", "label": _("What is wrong"), "fieldtype": "Data", "width": 520},
