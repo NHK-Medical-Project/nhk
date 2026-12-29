@@ -2,7 +2,7 @@
 
 A device's Item, its order rows, the orders and the visits each keep their own status.
 When they disagreed, only a developer could put it right. The Device Check button on the
-Item (`nhk/public/js/item.js`) shows an NHK Admin all of them and what is wrong, and
+Item (`nhk/public/js/item.js`) shows an NHK Record Fixer all of them and what is wrong, and
 offers a fix only where the records themselves show it is safe (owner, 29 Dec). The
 Devices to Check report lists the same findings for every device.
 
@@ -33,7 +33,9 @@ from nhk.api.order_closing import ROW_STATUS
 from nhk.api.order_steps import CLOSED, DEVICE_OUT, ROW_DONE
 from nhk.api.renewal_cancel import HELD, linked_orders
 
-ROLE = "NHK Admin"
+#: Who may see faulty records and correct them (owner, 29 Dec): this role's holders, granted by the owner,
+#: and System Manager.
+FIXERS = ("NHK Record Fixer", "System Manager")
 VISIT = "Technician Visit Entry"
 
 #: Rows whose device is with the patient or on its way back: its Item is Rented Out.
@@ -48,9 +50,9 @@ FIXES = {
 }
 
 
-def _assert_admin():
-	if ROLE not in frappe.get_roles():
-		frappe.throw(_("Only an NHK Admin can use Device Check."), frappe.PermissionError)
+def assert_fixer():
+	if set(FIXERS).isdisjoint(frappe.get_roles()):
+		frappe.throw(_("Only an NHK Record Fixer can see or correct faulty records."), frappe.PermissionError)
 
 
 # ---------------------------------------------------------------------------
@@ -205,7 +207,7 @@ def check(item_code):
 	"""Everything the Device Check dialog shows for one device: `device`, every submitted
 	order that lists it (`orders`), the open visits that reserve it (`visits`) and what is
 	wrong with the fixes offered (`findings`)."""
-	_assert_admin()
+	assert_fixer()
 	device = _device(item_code)
 	found = findings(device)
 	return {
@@ -254,7 +256,7 @@ def devices_to_check():
 def fix(item_code, action, target, reason, in_office=0):
 	"""Do one fix `check` offered: `action` (a key of `FIXES`) on its `target`. Refused
 	unless it is still offered now. Returns the device checked again."""
-	_assert_admin()
+	assert_fixer()
 	reason = cstr(reason).strip()
 	if not reason:
 		frappe.throw(_("Give a reason."))
