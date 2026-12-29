@@ -96,3 +96,44 @@ nhk.visit_dialogs = {
 		dialog.show();
 	},
 };
+
+// The reason dialog for correcting a faulty record, shared by the Item's Device Check and
+// the Faulty Records workspace. `finding` is what the server offered (problem, label, fix,
+// target, asks_in_office) about record `name`; the server checks all of it again.
+frappe.provide("nhk.record_fix");
+
+nhk.record_fix = {
+	ask(finding, name, { method, args, done }) {
+		const fields = [
+			{ fieldtype: "HTML", options: `<p>${frappe.utils.escape_html(finding.problem)}</p>` },
+			{ fieldname: "reason", fieldtype: "Small Text", label: __("Reason"), reqd: 1 },
+		];
+		if (finding.asks_in_office) {
+			fields.push({
+				fieldname: "in_office", fieldtype: "Check", reqd: 1,
+				label: __("I have checked: {0} is in the office", [name]),
+			});
+		}
+		const dialog = new frappe.ui.Dialog({
+			title: `${finding.label}: ${name}`,
+			fields,
+			primary_action_label: finding.label,
+			primary_action: (values) =>
+				frappe.call({
+					method,
+					args: {
+						...args, action: finding.fix, target: finding.target,
+						reason: values.reason, in_office: values.in_office ? 1 : 0,
+					},
+					freeze: true,
+					callback: (r) => {
+						if (r.exc) return;
+						dialog.hide();
+						frappe.show_alert({ message: __("Done. The reason is saved as a comment."), indicator: "green" });
+						done(r.message);
+					},
+				}),
+		});
+		dialog.show();
+	},
+};

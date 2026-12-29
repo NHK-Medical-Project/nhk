@@ -13,7 +13,7 @@ app_license = "mit"
 # app_include_css = "/assets/nhk/css/nhk.css"
 # Desk-wide: the pop-up when a technician accepts or rejects a job the user
 # assigned (nhk.api.notify.tell_office). Served from nhk/public, no build step.
-app_include_js = "/assets/nhk/js/nhk_desk.js?v=4"
+app_include_js = "/assets/nhk/js/nhk_desk.js?v=5"
 
 # include js, css files in header of web template
 # web_include_css = "/assets/nhk/css/nhk.css"
@@ -380,7 +380,7 @@ fixtures = [
 	},
 	{
 		"dt": "Role",
-		"filters": [["name", "in", ["NHK Technician", "NHK Admin", "NHK Super admin", "NHK Sales Person"]]],
+		"filters": [["name", "in", ["NHK Technician", "NHK Admin", "NHK Super admin", "NHK Sales Person", "NHK Record Fixer"]]],
 	},
 	{"dt": "Technician Category"},
 	# V3: a Sales Person login is the NHK Sales profile, which carries only the
@@ -406,9 +406,9 @@ fixtures = [
 	# `bench export-fixtures` drops those, so re-add them after one.
 	# V3 ticket 21: the Operations workspace, with its order counters and its tasks column.
 	{"dt": "Custom HTML Block", "filters": [["name", "in", [
-		"Draft Orders", "Operations Orders", "Operations Tasks",
+		"Draft Orders", "Operations Orders", "Operations Tasks", "Faulty Records",
 	]]]},
-	{"dt": "Workspace", "filters": [["name", "in", ["Draft Orders", "Operations"]]]},
+	{"dt": "Workspace", "filters": [["name", "in", ["Draft Orders", "Operations", "Faulty Records"]]]},
 	# V3 ticket 26: a doctor's Hospital is the linked one only (the owner, 17 Dec), so the Referrer's older
 	# free-text Hospital Name is hidden on its form; its data stays.
 	{"dt": "Property Setter", "filters": [["name", "in", ["Referrer-hospital_name-hidden"]]]},

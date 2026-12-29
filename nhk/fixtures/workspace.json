@@ -234,5 +234,80 @@
    }
   ],
   "title": "Operations"
+ },
+ {
+  "charts": [],
+  "content": "[{\"id\":\"nhkFrHead\",\"type\":\"header\",\"data\":{\"text\":\"<span class=\\\"h4\\\">Faulty Records</span>\",\"col\":12}},{\"id\":\"nhkFrBlock\",\"type\":\"custom_block\",\"data\":{\"custom_block_name\":\"Faulty Records\",\"col\":12}}]",
+  "creation": "2026-12-29 18:00:00.000000",
+  "custom_blocks": [
+   {
+    "creation": "2026-12-29 18:00:00.000000",
+    "custom_block_name": "Faulty Records",
+    "docstatus": 0,
+    "doctype": "Workspace Custom Block",
+    "idx": 1,
+    "label": "Faulty Records",
+    "modified": "2026-12-29 18:00:00.000000",
+    "modified_by": "Administrator",
+    "name": "nhkfrw0301",
+    "owner": "Administrator",
+    "parent": "Faulty Records",
+    "parentfield": "custom_blocks",
+    "parenttype": "Workspace"
+   }
+  ],
+  "docstatus": 0,
+  "doctype": "Workspace",
+  "for_user": "",
+  "hide_custom": 0,
+  "icon": null,
+  "idx": 0,
+  "indicator_color": "red",
+  "is_hidden": 0,
+  "label": "Faulty Records",
+  "links": [],
+  "modified": "2026-12-29 18:00:00.000000",
+  "modified_by": "Administrator",
+  "module": null,
+  "name": "Faulty Records",
+  "number_cards": [],
+  "owner": "Administrator",
+  "parent_page": "",
+  "public": 1,
+  "quick_lists": [],
+  "restrict_to_domain": null,
+  "roles": [
+   {
+    "creation": "2026-12-29 18:00:00.000000",
+    "docstatus": 0,
+    "doctype": "Has Role",
+    "idx": 1,
+    "modified": "2026-12-29 18:00:00.000000",
+    "modified_by": "Administrator",
+    "name": "nhkfrw0101",
+    "owner": "Administrator",
+    "parent": "Faulty Records",
+    "parentfield": "roles",
+    "parenttype": "Workspace",
+    "role": "NHK Record Fixer"
+   },
+   {
+    "creation": "2026-12-29 18:00:00.000000",
+    "docstatus": 0,
+    "doctype": "Has Role",
+    "idx": 2,
+    "modified": "2026-12-29 18:00:00.000000",
+    "modified_by": "Administrator",
+    "name": "nhkfrw0102",
+    "owner": "Administrator",
+    "parent": "Faulty Records",
+    "parentfield": "roles",
+    "parenttype": "Workspace",
+    "role": "System Manager"
+   }
+  ],
+  "sequence_id": 1.6,
+  "shortcuts": [],
+  "title": "Faulty Records"
  }
 ]

@@ -1,4 +1,4 @@
-// Item: Device Check, for NHK Admins (`nhk.api.device_check`).
+// Item: Device Check, for NHK Record Fixers (`nhk.api.device_check`).
 //
 // Shows where a device really is (its own status, every submitted order that lists
 // it, the open visits that reserve it), what disagrees, and a button for each fix the
@@ -9,7 +9,7 @@ frappe.provide("nhk.device_check");
 frappe.ui.form.on("Item", {
 	refresh(frm) {
 		// Not only device_type Rental: a replacement can reserve an Item of any type.
-		if (frm.is_new() || frm.doc.device_type === "Service" || !frappe.user.has_role("NHK Admin")) return;
+		if (frm.is_new() || frm.doc.device_type === "Service" || !frappe.user.has_role(["NHK Record Fixer", "System Manager"])) return;
 		frm.add_custom_button(__("Device Check"), () => nhk.device_check.open(frm));
 	},
 });
@@ -78,37 +78,13 @@ Object.assign(nhk.device_check, {
 	},
 
 	fix(frm, dialog, finding) {
-		const fields = [
-			{ fieldtype: "HTML", options: `<p>${frappe.utils.escape_html(finding.problem)}</p>` },
-			{ fieldname: "reason", fieldtype: "Small Text", label: __("Reason"), reqd: 1 },
-		];
-		if (finding.asks_in_office) {
-			fields.push({
-				fieldname: "in_office", fieldtype: "Check", reqd: 1,
-				label: __("I have checked: {0} is in the office", [frm.doc.name]),
-			});
-		}
-		const ask = new frappe.ui.Dialog({
-			title: finding.label,
-			fields,
-			primary_action_label: finding.label,
-			primary_action: (values) =>
-				frappe.call({
-					method: "nhk.api.device_check.fix",
-					args: {
-						item_code: frm.doc.name, action: finding.fix, target: finding.target,
-						reason: values.reason, in_office: values.in_office ? 1 : 0,
-					},
-					freeze: true,
-					callback: (r) => {
-						if (!r.message) return;
-						ask.hide();
-						this.render(frm, dialog, r.message);
-						frappe.show_alert({ message: __("Done. The reason is saved as a comment."), indicator: "green" });
-						frm.reload_doc();
-					},
-				}),
+		nhk.record_fix.ask(finding, frm.doc.name, {
+			method: "nhk.api.device_check.fix",
+			args: { item_code: frm.doc.name },
+			done: (device) => {
+				this.render(frm, dialog, device);
+				frm.reload_doc();
+			},
 		});
-		ask.show();
 	},
 });
