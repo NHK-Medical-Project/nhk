@@ -34,6 +34,7 @@ app_include_js = "/assets/nhk/js/nhk_desk.js?v=4"
 # after ERPNext's own sales_order.js. See .scratch/sales-order-controls-visits.
 # Task: Take, Complete and Assign to Sales Person on a Request or Task (nhk.api.request_queue).
 doctype_js = {
+	"Item": "public/js/item.js",
 	"Sales Order": "public/js/sales_order.js",
 	"Sales Person": "public/js/sales_person.js",
 	"Task": "public/js/task.js",

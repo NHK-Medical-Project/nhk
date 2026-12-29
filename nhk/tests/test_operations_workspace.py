@@ -102,7 +102,7 @@ def test_the_app_ships_the_operations_workspace_with_its_two_blocks(cleanup):
 def test_the_technician_planner_shortcut_comes_first_under_the_heading(cleanup):
 	"""V3 ticket 40 (the owner, 19 Dec: "it is important, we don't want it at the bottom"): the Technician Planner
 	shortcut is the first thing under the Operations heading, above the counters, wide enough to read on a laptop.
-	Draft Orders and NHK Technician stay under Also. A migrate installs it so."""
+	Draft Orders, NHK Technician and Devices to Check stay under Also. A migrate installs it so."""
 	def blocks(content):
 		return [(b["type"], b["data"].get("shortcut_name") or b["data"].get("custom_block_name")
 			or re.sub(r"<[^>]+>", "", b["data"].get("text", ""))) for b in json.loads(content)]
@@ -112,11 +112,12 @@ def test_the_technician_planner_shortcut_comes_first_under_the_heading(cleanup):
 		("header", "Operations"), ("shortcut", "Technician Planner"),
 		("custom_block", "Operations Orders"), ("custom_block", "Operations Tasks"),
 		("header", "Also"), ("shortcut", "Draft Orders"), ("shortcut", "NHK Technician"),
+		("shortcut", "Devices to Check"),
 	], blocks(shipped["content"])
 	planner = json.loads(shipped["content"])[1]
 	assert planner["data"]["col"] >= 4, planner
 	assert [s["label"] for s in sorted(shipped["shortcuts"], key=lambda s: s["idx"])] == [
-		"Technician Planner", "Draft Orders", "NHK Technician"], shipped["shortcuts"]
+		"Technician Planner", "Draft Orders", "NHK Technician", "Devices to Check"], shipped["shortcuts"]
 
 	installed = frappe.get_doc("Workspace", WORKSPACE)
 	assert blocks(installed.content) == blocks(shipped["content"]), "run bench migrate"

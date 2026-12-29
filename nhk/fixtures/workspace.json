@@ -47,7 +47,7 @@
  },
  {
   "charts": [],
-  "content": "[{\"id\":\"nhkOpsHead\",\"type\":\"header\",\"data\":{\"text\":\"<span class=\\\"h4\\\">Operations</span>\",\"col\":12}},{\"id\":\"nhkOpsPlanner\",\"type\":\"shortcut\",\"data\":{\"shortcut_name\":\"Technician Planner\",\"col\":4}},{\"id\":\"nhkOpsOrders\",\"type\":\"custom_block\",\"data\":{\"custom_block_name\":\"Operations Orders\",\"col\":12}},{\"id\":\"nhkOpsTasks\",\"type\":\"custom_block\",\"data\":{\"custom_block_name\":\"Operations Tasks\",\"col\":12}},{\"id\":\"nhkOpsLinks\",\"type\":\"header\",\"data\":{\"text\":\"<span class=\\\"h4\\\"><b>Also</b></span>\",\"col\":12}},{\"id\":\"nhkOpsDraft\",\"type\":\"shortcut\",\"data\":{\"shortcut_name\":\"Draft Orders\",\"col\":3}},{\"id\":\"nhkOpsTech\",\"type\":\"shortcut\",\"data\":{\"shortcut_name\":\"NHK Technician\",\"col\":3}}]",
+  "content": "[{\"id\":\"nhkOpsHead\",\"type\":\"header\",\"data\":{\"text\":\"<span class=\\\"h4\\\">Operations</span>\",\"col\":12}},{\"id\":\"nhkOpsPlanner\",\"type\":\"shortcut\",\"data\":{\"shortcut_name\":\"Technician Planner\",\"col\":4}},{\"id\":\"nhkOpsOrders\",\"type\":\"custom_block\",\"data\":{\"custom_block_name\":\"Operations Orders\",\"col\":12}},{\"id\":\"nhkOpsTasks\",\"type\":\"custom_block\",\"data\":{\"custom_block_name\":\"Operations Tasks\",\"col\":12}},{\"id\":\"nhkOpsLinks\",\"type\":\"header\",\"data\":{\"text\":\"<span class=\\\"h4\\\"><b>Also</b></span>\",\"col\":12}},{\"id\":\"nhkOpsDraft\",\"type\":\"shortcut\",\"data\":{\"shortcut_name\":\"Draft Orders\",\"col\":3}},{\"id\":\"nhkOpsTech\",\"type\":\"shortcut\",\"data\":{\"shortcut_name\":\"NHK Technician\",\"col\":3}},{\"id\":\"nhkOpsDevices\",\"type\":\"shortcut\",\"data\":{\"shortcut_name\":\"Devices to Check\",\"col\":3}}]",
   "creation": "2026-12-15 12:00:00.000000",
   "custom_blocks": [
    {
@@ -91,7 +91,7 @@
   "is_hidden": 0,
   "label": "Operations",
   "links": [],
-  "modified": "2026-12-19 12:00:00.000000",
+  "modified": "2026-12-29 12:00:00.000000",
   "modified_by": "Administrator",
   "module": null,
   "name": "Operations",
@@ -209,6 +209,28 @@
     "stats_filter": null,
     "type": "URL",
     "url": "/app/nhk-technician"
+   },
+   {
+    "color": "Red",
+    "creation": "2026-12-29 12:00:00.000000",
+    "doc_view": "",
+    "docstatus": 0,
+    "doctype": "Workspace Shortcut",
+    "format": null,
+    "idx": 4,
+    "label": "Devices to Check",
+    "link_to": "Devices to Check",
+    "modified": "2026-12-29 12:00:00.000000",
+    "modified_by": "Administrator",
+    "name": "nhkops0204",
+    "owner": "Administrator",
+    "parent": "Operations",
+    "parentfield": "shortcuts",
+    "parenttype": "Workspace",
+    "report_ref_doctype": "Item",
+    "stats_filter": null,
+    "type": "Report",
+    "url": null
    }
   ],
   "title": "Operations"
