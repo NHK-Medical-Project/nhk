@@ -109,7 +109,8 @@ def _free_devices(doc):
 
 
 def call_off_replacements(doc):
-	"""Cancel the order's open Replacement visits and tell the office."""
+	"""Cancel the order's open Replacement visits, and alert whoever assigned each one
+	(owner, 29 Dec: not every NHK Admin). Whoever finished the order is told on screen."""
 	from nhk.api.replacement import REPLACEMENT, call_off
 
 	for name in frappe.get_all(
@@ -127,7 +128,7 @@ def call_off_replacements(doc):
 			_("Book it again if the patient still needs it."),
 		)
 		frappe.msgprint(frappe.utils.escape_html(text), title=_("Replacement cancelled"), indicator="orange")
-		notify.tell_office_replacement_cancelled(visit, text)
+		notify.tell_office_about(visit, text, "Cancelled")
 
 
 def _why(doc):

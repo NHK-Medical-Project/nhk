@@ -573,49 +573,27 @@ def tell_office(visit, response, reason=None):
 	))
 
 
-def tell_office_about(visit, subject):
-	"""Tell whoever assigned `visit` something else the technician did -- a
-	payment collected, or left pending. After commit, as `tell_office`."""
+def tell_office_about(visit, subject, response="Payment"):
+	"""Tell whoever assigned `visit` something else that happened to it -- a payment
+	collected or left pending, or (`response` "Cancelled") a replacement called off
+	because its order was finished (`nhk.api.order_closing`). Not told when they did
+	it themselves. After commit, as `tell_office`."""
 	if frappe.flags.nhk_mute_notifications:
 		return
 	frappe.db.after_commit.add(functools.partial(
-		_tell_office_about, visit.name, subject, frappe.session.user
+		_tell_office_about, visit.name, subject, frappe.session.user, response
 	))
 
 
-def tell_office_replacement_cancelled(visit, subject):
-	"""Tell the office that a Replacement visit was cancelled because its order was
-	renewed, closed or cancelled (`nhk.api.order_closing`): whoever assigned it, and
-	the NHK Admins, since the patient may still need the replacement booked again.
-	Whoever finished the order is told on screen instead. After commit, as
-	`tell_office`."""
-	if frappe.flags.nhk_mute_notifications:
-		return
-	frappe.db.after_commit.add(functools.partial(
-		_tell_office_replacement_cancelled, visit.name, subject, frappe.session.user
-	))
-
-
-def _tell_office_replacement_cancelled(visit_name, subject, by):
-	try:
-		visit = frappe.db.get_value(
-			VISIT, visit_name, ["name", "sales_order_id", "assigned_by", "owner"], as_dict=True)
-		for to in dict.fromkeys([visit.assigned_by or visit.owner, *_nhk_admins()]):
-			if to and to not in (by, "Guest"):
-				_office_alert(to, subject, visit, "Cancelled", None)
-	except Exception:
-		frappe.log_error(title="Office alert failed", message=frappe.get_traceback())
-
-
-def _tell_office_about(visit_name, subject, technician_user):
+def _tell_office_about(visit_name, subject, by, response="Payment"):
 	try:
 		visit = frappe.db.get_value(
 			"Technician Visit Entry", visit_name,
 			["name", "sales_order_id", "assigned_by", "owner"], as_dict=True,
 		)
 		to = visit.assigned_by or visit.owner
-		if to and to not in (technician_user, "Guest"):
-			_office_alert(to, subject, visit, "Payment", None)
+		if to and to not in (by, "Guest"):
+			_office_alert(to, subject, visit, response, None)
 	except Exception:
 		frappe.log_error(title="Office alert failed", message=frappe.get_traceback())
 

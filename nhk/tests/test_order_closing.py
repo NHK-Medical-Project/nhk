@@ -150,13 +150,12 @@ def test_a_reserved_device_another_order_holds_is_not_freed(cleanup):
 	assert _item(spares[0]).status == "Reserved"
 
 
-def test_the_office_is_alerted_and_not_the_one_who_did_it(cleanup):
+def _alerts(cleanup, assigner):
+	"""Renew an order as Administrator with a replacement `assigner` gave out: (visit, order, who was told)."""
 	from nhk.api import notify
 
 	so, row, device, spares = _rental(cleanup)
 	visit = _schedule(cleanup, so, row, spares[0])["name"]
-	assigner = frappe.get_all("User", filters={"enabled": 1, "name": ("not in", ("Administrator", "Guest"))},
-							  pluck="name", limit=1)[0]
 	frappe.db.set_value(VISIT, visit, "assigned_by", assigner, update_modified=False)
 	frappe.db.commit()
 
@@ -171,11 +170,22 @@ def test_the_office_is_alerted_and_not_the_one_who_did_it(cleanup):
 		frappe.flags.nhk_mute_notifications = True
 		notify._office_alert = real
 		_forget(cleanup, so, visit)
+	return visit, so, told
 
-	people = [t[0] for t in told]
-	assert people[0] == assigner and set(notify._nhk_admins()) - {"Administrator"} <= set(people), people
-	assert "Administrator" not in people and len(people) == len(set(people)), people
-	assert all(visit in t[1] and so in t[1] and t[2] == "Cancelled" for t in told), told[0]
+
+def test_only_whoever_assigned_the_visit_is_alerted(cleanup):
+	"""Owner, 29 Dec: not every NHK Admin."""
+	assigner = frappe.get_all("User", filters={"enabled": 1, "name": ("not in", ("Administrator", "Guest"))},
+							  pluck="name", limit=1)[0]
+	visit, so, told = _alerts(cleanup, assigner)
+	assert [(to, response) for to, _subject, response in told] == [(assigner, "Cancelled")], told
+	assert visit in told[0][1] and so in told[0][1], told
+
+
+def test_whoever_finishes_the_order_is_told_on_screen_not_alerted(cleanup):
+	visit, _so, told = _alerts(cleanup, "Administrator")
+	assert told == [], told
+	assert visit in _shown(), _shown()
 
 
 # ---------------------------------------------------------------------------
